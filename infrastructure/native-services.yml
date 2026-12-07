@@ -1,0 +1,13 @@
+services:
+  postgres:
+    ports: ["127.0.0.1:5432:5432"]
+  redis:
+    ports: ["127.0.0.1:6379:6379"]
+  lavalink:
+    ports: ["127.0.0.1:2333:2333"]
+    volumes:
+      - ${MEDIA_DIR:?Set MEDIA_DIR to a host directory}:/media:ro
+  lavalink-secondary:
+    ports: ["127.0.0.1:2334:2333"]
+    volumes:
+      - ${MEDIA_DIR:?Set MEDIA_DIR to a host directory}:/media:ro

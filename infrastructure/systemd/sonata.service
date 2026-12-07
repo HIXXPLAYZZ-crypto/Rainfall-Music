@@ -1,0 +1,23 @@
+[Unit]
+Description=Sonata Discord Music Bot
+After=network-online.target postgresql.service redis-server.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sonata
+Group=sonata
+WorkingDirectory=/opt/sonata
+EnvironmentFile=/opt/sonata/.env
+ExecStart=/usr/bin/node --env-file-if-exists=.env dist/apps/main.js
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=25
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/sonata/media
+
+[Install]
+WantedBy=multi-user.target

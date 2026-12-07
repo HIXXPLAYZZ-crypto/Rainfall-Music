@@ -1,0 +1,10 @@
+packages: []
+allowBuilds:
+  "@prisma/engines": true
+  prisma: true
+  esbuild: true
+  protobufjs: true
+  msgpackr-extract: true
+minimumReleaseAge: 0
+overrides:
+  effect@3.20.0: 3.22.1

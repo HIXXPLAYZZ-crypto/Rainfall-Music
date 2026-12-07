@@ -1,0 +1,120 @@
+generator client {
+  provider = "prisma-client-js"
+}
+datasource db {
+  provider = "postgresql"
+}
+model Deployment {
+  appId String @id
+  shardCount Int
+}
+model Guild {
+  id String @id
+  settings GuildSettings?
+  session PlayerSession?
+  panel ControlPanel?
+  audits AuditLog[]
+  listens Listen[]
+}
+model GuildSettings {
+  guildId String @id
+  guild Guild @relation(fields:[guildId],references:[id],onDelete:Cascade)
+  values Json
+}
+model PlayerSession {
+  guildId String @id
+  guild Guild @relation(fields:[guildId],references:[id],onDelete:Cascade)
+  document Json
+  revision Int @default(0)
+  active Boolean @default(false)
+  updatedAt DateTime @updatedAt
+  @@index([active])
+}
+model ControlPanel {
+  guildId String @id
+  guild Guild @relation(fields:[guildId],references:[id],onDelete:Cascade)
+  channelId String
+  messageId String @unique
+}
+model User {
+  id String @id
+  historyEnabled Boolean @default(true)
+  locale String?
+  favorites Favorite[]
+  interests Interest[]
+  playlists Playlist[]
+  listens Listen[]
+}
+model Track {
+  key String @id
+  title String
+  artist String
+  document Json
+  favorites Favorite[]
+  entries PlaylistTrack[]
+  listens Listen[]
+}
+model Interest {
+  userId String
+  kind String
+  name String
+  user User @relation(fields:[userId],references:[id],onDelete:Cascade)
+  createdAt DateTime @default(now())
+  @@id([userId,kind,name])
+}
+model Favorite {
+  userId String
+  trackKey String
+  createdAt DateTime @default(now())
+  user User @relation(fields:[userId],references:[id],onDelete:Cascade)
+  track Track @relation(fields:[trackKey],references:[key],onDelete:Cascade)
+  @@id([userId,trackKey])
+  @@index([userId,createdAt])
+}
+model Playlist {
+  id String @id @default(uuid())
+  userId String
+  user User @relation(fields:[userId],references:[id],onDelete:Cascade)
+  name String
+  public Boolean @default(false)
+  entries PlaylistTrack[]
+  @@unique([userId,name])
+}
+model PlaylistTrack {
+  id String @id @default(uuid())
+  playlistId String
+  playlist Playlist @relation(fields:[playlistId],references:[id],onDelete:Cascade)
+  position Int
+  trackKey String
+  track Track @relation(fields:[trackKey],references:[key])
+  @@unique([playlistId,position])
+}
+model Listen {
+  id String @id @default(uuid())
+  userId String
+  guildId String
+  trackKey String
+  user User @relation(fields:[userId],references:[id],onDelete:Cascade)
+  guild Guild @relation(fields:[guildId],references:[id],onDelete:Cascade)
+  track Track @relation(fields:[trackKey],references:[key])
+  playedMs Int
+  createdAt DateTime @default(now())
+  @@index([userId,createdAt])
+  @@index([guildId,createdAt])
+  @@index([createdAt])
+}
+model AuditLog {
+  id String @id @default(uuid())
+  guildId String
+  guild Guild @relation(fields:[guildId],references:[id],onDelete:Cascade)
+  actorId String?
+  operation String
+  createdAt DateTime @default(now())
+  @@index([guildId,createdAt])
+  @@index([createdAt])
+}
+model Receipt {
+  id String @id
+  createdAt DateTime @default(now())
+  @@index([createdAt])
+}

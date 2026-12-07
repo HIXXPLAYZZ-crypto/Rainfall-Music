@@ -1,0 +1,5 @@
+[extend]
+useDefault = true
+[[allowlists]]
+description = "Generated dependencies, build artifacts and locally provisioned configuration"
+paths = ['''(^|/)(node_modules|dist|coverage|.git)/''']

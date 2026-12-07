@@ -1,0 +1,7 @@
+CREATE TABLE "Interest" (
+ "userId" TEXT NOT NULL REFERENCES "User"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+ "kind" TEXT NOT NULL,
+ "name" TEXT NOT NULL,
+ "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ CONSTRAINT "Interest_pkey" PRIMARY KEY ("userId","kind","name")
+);

@@ -1,0 +1,158 @@
+name: sonata
+x-logging: &logging
+  driver: json-file
+  options: { max-size: 10m, max-file: "3" }
+x-app: &app
+  image: sonata:local
+  build: { context: ., target: production }
+  env_file: .env
+  environment: &runtime
+    DATABASE_URL: postgresql://sonata:${POSTGRES_PASSWORD:?run init-env}@postgres:5432/sonata
+    REDIS_URL: redis://:${REDIS_PASSWORD:?run init-env}@redis:6379
+    MEDIA_DIR: /media
+    NODE_MEDIA_DIR: /media
+    METRICS_HOST: 0.0.0.0
+  logging: *logging
+  security_opt: [no-new-privileges:true]
+services:
+  postgres:
+    image: postgres:18.7
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: sonata
+      POSTGRES_DB: sonata
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run init-env}
+    volumes: [postgres-data:/var/lib/postgresql]
+    healthcheck:
+      {
+        test: [CMD-SHELL, pg_isready -U sonata -d sonata],
+        interval: 10s,
+        timeout: 4s,
+        retries: 10,
+      }
+    logging: *logging
+  redis:
+    image: redis:8.12.1-alpine
+    restart: unless-stopped
+    environment: { REDISCLI_AUTH: "${REDIS_PASSWORD:?run init-env}" }
+    command:
+      [
+        redis-server,
+        --requirepass,
+        "${REDIS_PASSWORD:?run init-env}",
+        --maxmemory,
+        192mb,
+        --maxmemory-policy,
+        noeviction,
+        --appendonly,
+        "no",
+        --save,
+        "",
+      ]
+    healthcheck:
+      { test: [CMD, redis-cli, ping], interval: 10s, timeout: 4s, retries: 10 }
+    logging: *logging
+  lavalink:
+    image: ghcr.io/lavalink-devs/lavalink:4.2.2
+    restart: unless-stopped
+    environment:
+      LAVALINK_PASSWORD: ${LAVALINK_PASSWORD:?run init-env}
+      _JAVA_OPTIONS: -Xms96m -Xmx512m
+    volumes:
+      [
+        ./infrastructure/lavalink/application.yml:/opt/Lavalink/application.yml:ro,
+        media:/media:ro,
+      ]
+    logging: *logging
+  lavalink-secondary:
+    image: ghcr.io/lavalink-devs/lavalink:4.2.2
+    restart: unless-stopped
+    environment:
+      LAVALINK_PASSWORD: ${LAVALINK_SECONDARY_PASSWORD:?run init-env}
+      _JAVA_OPTIONS: -Xms64m -Xmx384m
+    volumes:
+      [
+        ./infrastructure/lavalink/application.yml:/opt/Lavalink/application.yml:ro,
+        media:/media:ro,
+      ]
+    logging: *logging
+  media-init:
+    image: node:26.14.0-bookworm-slim
+    user: "0:0"
+    command: [chown, "1000:1000", /media]
+    volumes: [media:/media]
+    restart: "no"
+  migrate:
+    <<: *app
+    command: [pnpm, migrate]
+    depends_on: { postgres: { condition: service_healthy } }
+    restart: "no"
+  bot:
+    <<: *app
+    restart: unless-stopped
+    init: true
+    volumes: [media:/media]
+    depends_on:
+      {
+        media-init: { condition: service_completed_successfully },
+        migrate: { condition: service_completed_successfully },
+        redis: { condition: service_healthy },
+        lavalink: { condition: service_started },
+      }
+    healthcheck:
+      test:
+        [
+          CMD,
+          node,
+          -e,
+          "fetch('http://127.0.0.1:9091/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    stop_grace_period: 25s
+  proxy:
+    image: caddy:2.11.9-alpine
+    profiles: [web]
+    depends_on: [bot]
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    environment: { DOMAIN: "${DOMAIN:-localhost}" }
+    volumes:
+      [
+        ./infrastructure/proxy/Caddyfile:/etc/caddy/Caddyfile:ro,
+        caddy-data:/data,
+        caddy-config:/config,
+      ]
+    logging: *logging
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    profiles: [monitoring]
+    restart: unless-stopped
+    volumes:
+      [./infrastructure/prometheus:/etc/prometheus:ro, metrics:/prometheus]
+    logging: *logging
+  grafana:
+    image: grafana/grafana:13.3.2
+    profiles: [monitoring]
+    restart: unless-stopped
+    environment:
+      {
+        GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD:-}",
+        GF_USERS_ALLOW_SIGN_UP: "false",
+      }
+    ports: ["127.0.0.1:3000:3000"]
+    volumes:
+      [
+        grafana-data:/var/lib/grafana,
+        ./infrastructure/grafana/provisioning:/etc/grafana/provisioning:ro,
+        ./infrastructure/grafana/dashboards:/var/lib/sonata-dashboards:ro,
+      ]
+    logging: *logging
+volumes:
+  postgres-data: {}
+  media: {}
+  caddy-data: {}
+  caddy-config: {}
+  metrics: {}
+  grafana-data: {}

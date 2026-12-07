@@ -1,0 +1,7 @@
+node_modules
+dist
+coverage
+work
+pnpm-lock.yaml
+prisma/migrations
+docs/benchmark-results.json

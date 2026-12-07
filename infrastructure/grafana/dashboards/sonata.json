@@ -1,0 +1,80 @@
+{
+  "title": "Sonata audio operations",
+  "uid": "sonata",
+  "schemaVersion": 39,
+  "version": 2,
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Active voice connections",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 0, "y": 0, "w": 12, "h": 8 },
+      "targets": [{ "refId": "A", "expr": "sonata_voice" }]
+    },
+    {
+      "id": 2,
+      "title": "Available audio nodes",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 12, "y": 0, "w": 12, "h": 8 },
+      "targets": [{ "refId": "A", "expr": "sonata_nodes" }]
+    },
+    {
+      "id": 3,
+      "title": "Command latency p95 (s)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 0, "y": 8, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95,sum by(le)(rate(sonata_operation_seconds_bucket{operation=\"command\"}[5m])))"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Supervised failures per second",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 12, "y": 8, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by(subsystem)(rate(sonata_failures_total[5m]))"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Cache hit ratio",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 0, "y": 16, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by(cache)(rate(sonata_cache_events_total{result=\"hit\"}[5m])) / clamp_min(sum by(cache)(rate(sonata_cache_events_total[5m])), 0.001)"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Commands per second by outcome",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 12, "y": 16, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by(outcome)(rate(sonata_commands_total[5m]))"
+        }
+      ]
+    }
+  ]
+}

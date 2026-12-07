@@ -1,0 +1,6 @@
+{$DOMAIN} {
+  encode zstd gzip
+  reverse_proxy bot:8080 {
+    flush_interval -1
+  }
+}

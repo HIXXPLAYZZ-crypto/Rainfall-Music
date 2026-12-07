@@ -1,0 +1,39 @@
+﻿{
+  "measuredAt": "2026-12-07T21:49:34.806Z",
+  "host": {
+    "os": "win32 10.0.26300 x64",
+    "cpu": "AMD Ryzen 7 9700X 8-Core Processor             ",
+    "logicalCPUs": 8,
+    "ramGiB": 31,
+    "node": "v26.14.0"
+  },
+  "unit": "microseconds per operation",
+  "dataset": {
+    "pendingTracks": 1000,
+    "samplesPerOperation": 10000,
+    "warmupPerOperation": 2000
+  },
+  "scope": "One process, one synthetic guild, in-memory operations only. Includes timer overhead and GC. Excludes storage, network, and audible latency.",
+  "values": {
+    "pause transition": {
+      "p50": 0.1,
+      "p95": 0.3,
+      "p99": 0.9
+    },
+    "move last queue item to first": {
+      "p50": 0.3,
+      "p95": 0.5,
+      "p99": 0.7
+    },
+    "skip current track": {
+      "p50": 0.4,
+      "p95": 2,
+      "p99": 3.9
+    },
+    "in-memory provider cache hit": {
+      "p50": 0.5,
+      "p95": 0.8,
+      "p99": 1.2
+    }
+  }
+}

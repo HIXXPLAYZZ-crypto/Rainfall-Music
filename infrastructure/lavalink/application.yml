@@ -1,0 +1,35 @@
+spring:
+  cloud:
+    config:
+      enabled: false
+server:
+  port: 2333
+  address: 0.0.0.0
+lavalink:
+  server:
+    password: ${LAVALINK_PASSWORD}
+    sources:
+      youtube: false
+      bandcamp: true
+      soundcloud: true
+      twitch: true
+      vimeo: false
+      nico: false
+      http: false
+      local: true
+    soundcloudFilterOutPreviewTracks: true
+    playerUpdateInterval: 5
+    opusEncodingQuality: 10
+    resamplingQuality: HIGH
+    trackStuckThresholdMs: 10000
+    useSeekGhosting: true
+metrics:
+  prometheus:
+    enabled: true
+    endpoint: /metrics
+logging:
+  level:
+    root: INFO
+    lavalink: INFO
+  request:
+    enabled: false

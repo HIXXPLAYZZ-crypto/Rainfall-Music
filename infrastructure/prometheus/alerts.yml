@@ -1,0 +1,23 @@
+groups:
+  - name: sonata
+    rules:
+      - alert: SonataWorkerDown
+        expr: up{job="sonata"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations: { summary: "Sonata worker telemetry is unavailable" }
+      - alert: SonataAudioUnavailable
+        expr: sonata_nodes == 0
+        for: 2m
+        labels: { severity: warning }
+        annotations: { summary: "No usable audio node" }
+      - alert: SonataCommandFailures
+        expr: sum(rate(sonata_commands_total{outcome="error"}[5m])) > 0.5
+        for: 3m
+        labels: { severity: warning }
+        annotations: { summary: "Elevated command error rate" }
+      - alert: SonataHighCommandLatency
+        expr: histogram_quantile(0.95, sum by (le) (rate(sonata_operation_seconds_bucket{operation="command"}[5m]))) > 1.0
+        for: 5m
+        labels: { severity: warning }
+        annotations: { summary: "Command p95 latency exceeded 1 second" }

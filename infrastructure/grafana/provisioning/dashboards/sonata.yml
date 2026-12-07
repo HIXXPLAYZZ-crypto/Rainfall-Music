@@ -1,0 +1,4 @@
+apiVersion: 1
+providers:
+  - name: Sonata
+    options: { path: /var/lib/sonata-dashboards }
