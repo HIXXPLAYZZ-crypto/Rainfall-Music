@@ -1193,8 +1193,21 @@ describe("MusicPlatform orchestration, recovery, crossfade, library, and observa
     expect((await h.platform.read(h.guildId)).state.voiceChannelId).toBe(
       "300000000000000002",
     );
+    await h.platform.execute(
+      h.guildId,
+      { ...h.actor, voiceChannelId: "300000000000000002" },
+      "play",
+      { query: "QueuedBeforeLeave" },
+      randomUUID(),
+    );
+    expect(
+      (await h.platform.read(h.guildId)).state.queue.length,
+    ).toBeGreaterThanOrEqual(1);
     await h.platform.voiceGone(h.guildId, "300000000000000002");
-    expect((await h.platform.read(h.guildId)).state.voiceChannelId).toBeNull();
+    const afterLeave = await h.platform.read(h.guildId);
+    expect(afterLeave.state.voiceChannelId).toBeNull();
+    expect(afterLeave.state.current).toBeNull();
+    expect(afterLeave.state.queue).toEqual([]);
     await h.platform.removeGuild(h.guildId);
   });
 

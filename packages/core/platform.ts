@@ -777,7 +777,15 @@ export class MusicPlatform implements Platform {
     await this.serial(id, async () => {
       const s = await this.store.transaction(id, async (tx) => {
         const snap = await this.store.read(id, tx);
-        if (snap.state.voiceChannelId !== old) return;
+        if (
+          snap.state.voiceChannelId !== old &&
+          !(
+            op.type === "leave" &&
+            !snap.state.voiceChannelId &&
+            (snap.state.current || snap.state.queue.length)
+          )
+        )
+          return;
         const next = transition(snap.state, op);
         await this.account(tx, id, snap.state, next);
         const rev = await this.store.persist(tx, id, next);
@@ -1922,6 +1930,13 @@ export class MusicPlatform implements Platform {
               };
             } else {
               ops = actions(cmd, a, before, actor, selected);
+            }
+            if (
+              !before.voiceChannelId &&
+              ops[0]?.type === "join" &&
+              (before.current || before.queue.length)
+            ) {
+              ops = [{ type: "leave" }, ...ops];
             }
             if (["stop", "clear", "leave"].includes(cmd)) {
               this.manualStopAt.set(id, Date.now());

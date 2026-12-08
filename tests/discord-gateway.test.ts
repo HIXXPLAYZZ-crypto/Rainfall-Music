@@ -290,14 +290,14 @@ describe("Discord Gateway, Prefix Commands, Interactions, and Utility Controls",
     );
     expect(reply).toHaveBeenCalled();
 
-    // Voice disconnect -> 15s grace period -> platform.voiceGone
+    // Voice disconnect clears VC session immediately without waiting 15s
     f.guild.members.me.voice.channelId = null as unknown as string;
     f.client.emit(
       "voiceStateUpdate",
       { guild: f.guild, id: "bot1", channelId: voiceId },
       { guild: f.guild, id: "bot1", channelId: null },
     );
-    await vi.advanceTimersByTimeAsync(15100);
+    await vi.advanceTimersByTimeAsync(10);
     expect(f.platform.voiceGone).toHaveBeenCalledWith(guildId, voiceId);
 
     // Bot moved between voice channels + stage suppress request to speak
@@ -896,7 +896,7 @@ describe("Discord Gateway, Prefix Commands, Interactions, and Utility Controls",
     ).rejects.toThrow(/Message Content Intent/);
   });
 
-  it("moves the voice panel to the bottom after chat input or prefix replies while ignoring bot messages", async () => {
+  it("moves the voice panel to the bottom only after bot command replies while ignoring casual member chat and bot messages", async () => {
     const f = makeBotFixture();
     const gw = createGateway(f.client as unknown as Client, f.platform, {
       applicationId: "123456789012345678",
@@ -921,7 +921,7 @@ describe("Discord Gateway, Prefix Commands, Interactions, and Utility Controls",
       await vi.advanceTimersByTimeAsync(2500);
       expect(f.vc.send).toHaveBeenCalledTimes(1);
 
-      // Human casual chat in the voice channel pushes the panel down.
+      // Human casual chat in the voice channel must NOT move the panel.
       f.client.emit("messageCreate", {
         inGuild: () => true,
         author: { bot: false, id: userId },
@@ -932,7 +932,7 @@ describe("Discord Gateway, Prefix Commands, Interactions, and Utility Controls",
         member: f.member,
       });
       await vi.advanceTimersByTimeAsync(2500);
-      expect(f.vc.send).toHaveBeenCalledTimes(2);
+      expect(f.vc.send).toHaveBeenCalledTimes(1);
 
       // Prefix command reply lands before the panel moves below it.
       const cmdReply = vi.fn(async () => {});
@@ -948,10 +948,10 @@ describe("Discord Gateway, Prefix Commands, Interactions, and Utility Controls",
       });
       await vi.advanceTimersByTimeAsync(2500);
       expect(cmdReply).toHaveBeenCalledOnce();
-      expect(f.vc.send).toHaveBeenCalledTimes(3);
+      expect(f.vc.send).toHaveBeenCalledTimes(2);
       const replyOrder = cmdReply.mock.invocationCallOrder[0]!;
-      const thirdSendOrder = f.vc.send.mock.invocationCallOrder[2]!;
-      expect(thirdSendOrder).toBeGreaterThan(replyOrder);
+      const secondSendOrder = f.vc.send.mock.invocationCallOrder[1]!;
+      expect(secondSendOrder).toBeGreaterThan(replyOrder);
     } finally {
       gw.stop();
     }

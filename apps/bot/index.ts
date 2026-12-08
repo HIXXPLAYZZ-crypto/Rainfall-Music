@@ -545,14 +545,21 @@ export function createGateway(
       clearVoiceTimer(id);
       if (old.channelId && !next.channelId) {
         const lost = old.channelId;
-        const timer = setTimeout(() => {
-          voiceTimers.delete(id);
-          if (next.guild.available && !next.guild.members.me?.voice.channelId) {
-            supervise("voice.disconnected", platform.voiceGone(id, lost));
-          }
-        }, 15000);
-        timer.unref();
-        voiceTimers.set(id, timer);
+        if (next.guild.available && !next.guild.members.me?.voice.channelId) {
+          supervise("voice.disconnected", platform.voiceGone(id, lost));
+        } else {
+          const timer = setTimeout(() => {
+            voiceTimers.delete(id);
+            if (
+              next.guild.available &&
+              !next.guild.members.me?.voice.channelId
+            ) {
+              supervise("voice.disconnected", platform.voiceGone(id, lost));
+            }
+          }, 1500);
+          timer.unref();
+          voiceTimers.set(id, timer);
+        }
       }
       if (
         old.channelId &&
@@ -606,7 +613,7 @@ export function createGateway(
 
   async function prefix(m: Message) {
     if (!m.inGuild() || m.author.bot || m.webhookId) return;
-    let replyDelay = 750;
+    let botReplied = false;
     const runPrefix = async () => {
       if (config.prefixMode === false || !m.member) return;
       const cfg = await guildPrefixSettings(m.guildId);
@@ -626,7 +633,7 @@ export function createGateway(
           ? trimmed.slice(cfg.prefix.length).trim()
           : "";
       if (/^spotify\s+(?:connect|link)\b/i.test(afterPrefix)) {
-        replyDelay = 350;
+        botReplied = true;
         await m.reply({
           content:
             "Run the private `/spotify connect` slash command to link your Spotify account safely.",
@@ -652,7 +659,7 @@ export function createGateway(
             e instanceof PublicError
               ? e.message
               : "Unable to read the attached playlist file.";
-          replyDelay = 350;
+          botReplied = true;
           await m.reply({
             content: msg,
             allowedMentions: { parse: [], repliedUser: false },
@@ -682,7 +689,7 @@ export function createGateway(
           trimmed.startsWith(cfg.prefix) &&
           /^(?:p(?:lay)?|import)$/i.test(afterPrefix)
         ) {
-          replyDelay = 350;
+          botReplied = true;
           await m.reply({
             content:
               "Attach an MP3/WAV/FLAC/OGG/AAC/M4A file (up to 24 MiB) or a .csv/.txt playlist export (up to 256 KiB).",
@@ -691,7 +698,7 @@ export function createGateway(
         }
         return;
       }
-      replyDelay = 350;
+      botReplied = true;
       try {
         if (
           parsed.command === "prefix noprefix" &&
@@ -744,8 +751,8 @@ export function createGateway(
     try {
       await runPrefix();
     } finally {
-      if (panels.tracksChannel(m.guildId, m.channelId))
-        panels.repost(m.guildId, replyDelay);
+      if (botReplied && panels.tracksChannel(m.guildId, m.channelId))
+        panels.repost(m.guildId, 350);
     }
   }
 
@@ -778,7 +785,8 @@ export function createGateway(
       client.on(Events.ChannelUpdate, onChannelUpdate);
       client.on(Events.GuildDelete, onGuildDelete);
       client.on(Events.ClientReady, onReady);
-      client.on(Events.MessageCreate, onMessage);
+      if (config.prefixMode !== false)
+        client.on(Events.MessageCreate, onMessage);
       if (client.isReady()) onReady();
     },
     stop() {

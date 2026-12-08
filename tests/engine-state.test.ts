@@ -165,7 +165,19 @@ describe("playback state and queue journal", () => {
     expect(s.voiceChannelId).toBe("vc");
     s = transition(s, { type: "leave" });
     expect(s.voiceChannelId).toBeNull();
+    expect(s.current).toBeNull();
+    expect(s.queue).toEqual([]);
     expect(s.history).toHaveLength(1);
+    const active = transition(
+      transition(initialState(80, 0), { type: "join", channelId: "vc-1" }),
+      { type: "add", tracks: [track("song-1"), track("song-2")] },
+      0,
+    );
+    expect(active.queue).toHaveLength(1);
+    const afterLeave = transition(active, { type: "leave" });
+    expect(afterLeave.voiceChannelId).toBeNull();
+    expect(afterLeave.current).toBeNull();
+    expect(afterLeave.queue).toEqual([]);
     expect(() => transition(s, { type: "pause" })).toThrow();
     expect(() => transition(initialState(), { type: "previous" })).toThrow();
     expect(transition(start(["one"]), { type: "skip" }).current).toBe(null);
