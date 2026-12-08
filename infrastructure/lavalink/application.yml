@@ -62,7 +62,7 @@ plugins:
     sources:
       spotify: true
       applemusic: false
-      deezer: true
+      deezer: false
       yandexmusic: false
       flowerytts: false
       youtube: false
@@ -70,7 +70,7 @@ plugins:
       tidal: false
       qobuz: false
       ytdlp: false
-      jiosaavn: true
+      jiosaavn: false
     spotify:
       clientId: "${SPOTIFY_CLIENT_ID:}"
       clientSecret: "${SPOTIFY_CLIENT_SECRET:}"
