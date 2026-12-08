@@ -339,6 +339,34 @@ export class Resolver {
     const nodes = this.select();
     if (!nodes.length) throw new Error("No audio node is ready.");
     const key = catalogKey(input);
+    if (key && "resource" in key) {
+      const url = new URL(key.resource);
+      const isSpotify = url.hostname === "open.spotify.com";
+      const provider = isSpotify
+        ? "spotify"
+        : url.hostname === "www.deezer.com"
+          ? "deezer"
+          : "applemusic";
+      const kind = /^\/(?:[a-z]{2}\/)?(album|playlist)\//.exec(
+        url.pathname,
+      )?.[1];
+      if (nodes.some((n) => n.available.includes(provider))) {
+        try {
+          const direct = await this.resolveRoutes(
+            [{ source: provider, identifier: key.resource }],
+            nodes,
+          );
+          if (direct.length) return direct;
+        } catch {
+          // Fall through to catalog API fallback or explicit restriction error below.
+        }
+      }
+      if (isSpotify && kind) {
+        throw new Error(
+          "Spotify playlist and album imports require configured Spotify API credentials (SPOTIFY_CLIENT_ID / SPOTIFY_CLIENT_SECRET) on Lavalink.",
+        );
+      }
+    }
     const credits =
       key && this.catalog ? await this.catalog.lookupMany(key) : undefined;
     if (key && !credits)
@@ -346,17 +374,25 @@ export class Resolver {
         "MusicBrainz catalog metadata is disabled on this deployment.",
       );
     if (credits && credits.length > 1) {
-      const resolved: Track[] = [];
-      for (const credit of credits.slice(0, 25)) {
-        const tracks = await this.searchTerm(
-          [credit.artist, credit.title].filter(Boolean).join(" "),
-          order,
-          nodes,
-        );
-        const matched = matchCredit(credit, tracks) ?? tracks[0];
-        if (matched) resolved.push(matched);
-      }
-      return resolved;
+      const batch = credits.slice(0, 25);
+      const out = new Array<Track | undefined>(batch.length);
+      let nextIdx = 0;
+      const workerCount = Math.min(4, batch.length);
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (nextIdx < batch.length) {
+            const idx = nextIdx++;
+            const credit = batch[idx]!;
+            const tracks = await this.searchTerm(
+              [credit.artist, credit.title].filter(Boolean).join(" "),
+              order,
+              nodes,
+            );
+            out[idx] = matchCredit(credit, tracks) ?? tracks[0];
+          }
+        }),
+      );
+      return out.filter((t): t is Track => Boolean(t));
     }
     const credit = credits?.[0];
     if (credit) input = [credit.artist, credit.title].filter(Boolean).join(" ");

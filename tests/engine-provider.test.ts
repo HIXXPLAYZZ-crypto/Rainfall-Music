@@ -10,7 +10,11 @@ import {
   checkedUrl,
   publicAddress,
 } from "../packages/engine/media.js";
-import { catalogKey, matchCredit } from "../packages/engine/catalog.js";
+import {
+  MusicBrainz,
+  catalogKey,
+  matchCredit,
+} from "../packages/engine/catalog.js";
 
 const raw: RawTrack = {
   encoded: "encoded",
@@ -257,5 +261,216 @@ describe("provider routing and downstream boundary", () => {
     await resolver.search("blinding lights", "u2");
     expect(spResolve).toHaveBeenCalledTimes(1);
     expect(spResolve).toHaveBeenCalledWith("spsearch:Blinding Lights");
+  });
+
+  it("uses LavaSrc directly for Spotify playlists when the node supports spotify", async () => {
+    const sample: RawTrack = {
+      encoded: "e-sp-pl",
+      info: {
+        identifier: "sp1",
+        isSeekable: true,
+        author: "The Weeknd",
+        length: 200_000,
+        isStream: false,
+        position: 0,
+        title: "Blinding Lights",
+        uri: "https://open.spotify.com/track/0VjIjW4GlUZAMYd2vXMi3b",
+        isrc: "USUG11904206",
+        sourceName: "spotify",
+      },
+      pluginInfo: {},
+    };
+    const spResolve = vi.fn(async () => ({
+      loadType: LoadType.PLAYLIST as const,
+      data: {
+        encoded: "",
+        info: { name: "Starboy Mix", selectedTrack: -1 },
+        pluginInfo: {},
+        tracks: [sample],
+      },
+    }));
+    const resolver = new Resolver(
+      () => [
+        {
+          name: "primary",
+          available: ["spotify", "ytmusic"],
+          resolve: spResolve,
+        },
+      ],
+      ["ytmusic", "spotify"],
+    );
+    const tracks = await resolver.search(
+      "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M",
+      "u1",
+    );
+    expect(spResolve).toHaveBeenCalledTimes(1);
+    expect(spResolve).toHaveBeenCalledWith(
+      "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M",
+    );
+    expect(tracks).toHaveLength(1);
+    expect(tracks[0]?.title).toBe("Blinding Lights");
+  });
+
+  it("throws a clear Spotify credential error when playlist import cannot resolve", async () => {
+    const resolver = new Resolver(
+      () => [
+        {
+          name: "primary",
+          available: ["ytmusic"],
+          resolve: vi.fn(async () => ({
+            loadType: LoadType.EMPTY as const,
+            data: {},
+          })),
+        },
+      ],
+      ["ytmusic"],
+    );
+    await expect(
+      resolver.search(
+        "https://open.spotify.com/album/4yP0hdKOZPNshxUOjY0cZj",
+        "u1",
+      ),
+    ).rejects.toThrow("SPOTIFY_CLIENT_ID");
+  });
+
+  it("falls back to oEmbed search for single Spotify track URLs when LavaSrc is unavailable", async () => {
+    const sample: RawTrack = {
+      encoded: "e-ytm",
+      info: {
+        identifier: "yt1",
+        isSeekable: true,
+        author: "Daft Punk",
+        length: 248_000,
+        isStream: false,
+        position: 0,
+        title: "Instant Crush",
+        uri: "https://music.youtube.com/watch?v=a5uQMwRMHcs",
+        sourceName: "youtube",
+      },
+      pluginInfo: {},
+    };
+    const ytmResolve = vi.fn(async () => ({
+      loadType: LoadType.SEARCH as const,
+      data: [sample],
+    }));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.startsWith("https://open.spotify.com/oembed")) {
+          return new Response(
+            JSON.stringify({
+              title: "Instant Crush",
+              author_name: "Daft Punk",
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      }),
+    );
+    try {
+      const resolver = new Resolver(
+        () => [
+          { name: "primary", available: ["youtube"], resolve: ytmResolve },
+        ],
+        ["ytmusic"],
+        undefined,
+        new MusicBrainz("ops@example.com"),
+      );
+      const tracks = await resolver.search(
+        "https://open.spotify.com/track/2cGxRwrMyEAp8dEbuZaVv6",
+        "u1",
+      );
+      expect(tracks).toHaveLength(1);
+      expect(tracks[0]?.title).toBe("Instant Crush");
+      expect(ytmResolve).toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("resolves multi-credit Deezer albums with bounded concurrency (<= 4)", async () => {
+    const items = Array.from({ length: 8 }, (_, idx) => ({
+      title: `Track ${idx + 1}`,
+      artist: { name: `Artist ${idx + 1}` },
+      isrc: `USRC0000000${idx}`,
+      duration: 180,
+    }));
+    let inFlight = 0;
+    let peak = 0;
+    const ytmResolve = vi.fn(async (query: string) => {
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      await new Promise((r) => setTimeout(r, 15));
+      inFlight -= 1;
+      const num =
+        items.findIndex((item) => query.includes(item.title)) + 1 || 1;
+      return {
+        loadType: LoadType.SEARCH as const,
+        data: [
+          {
+            encoded: `e-${num}`,
+            info: {
+              identifier: `id-${num}`,
+              isSeekable: true,
+              author: `Artist ${num}`,
+              length: 180_000,
+              isStream: false,
+              position: 0,
+              title: `Track ${num}`,
+              uri: `https://music.youtube.com/watch?v=${num}`,
+              sourceName: "youtube",
+            },
+            pluginInfo: {},
+          },
+        ],
+      };
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url === "https://api.deezer.com/album/12345") {
+          return new Response(
+            JSON.stringify({
+              title: "Synthetic Album",
+              tracks: { data: items },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      }),
+    );
+    try {
+      const resolver = new Resolver(
+        () => [
+          { name: "primary", available: ["youtube"], resolve: ytmResolve },
+        ],
+        ["ytmusic"],
+        undefined,
+        new MusicBrainz("ops@example.com"),
+      );
+      const tracks = await resolver.search(
+        "https://www.deezer.com/album/12345",
+        "u1",
+      );
+      expect(tracks).toHaveLength(8);
+      expect(peak).toBeGreaterThan(1);
+      expect(peak).toBeLessThanOrEqual(4);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
