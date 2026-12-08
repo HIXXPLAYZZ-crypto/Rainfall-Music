@@ -1017,8 +1017,9 @@ export class MusicPlatform implements Platform {
     );
     return {
       message:
-        "1. Open the Spotify authorization link below and approve playlist read access.\n" +
-        "2. After approving, if your browser lands on the callback page, return here — or copy the final address bar URL (or `code` + `state`) and click **Complete Spotify Sign-In**.\n" +
+        "Public Spotify playlists already play directly without connecting an account (linking is only needed for private/collaborative playlists).\n" +
+        "1. Open the Spotify sign-in link below and approve access.\n" +
+        "2. After approving, copy the final browser address bar URL (even if localhost says refused to connect) and click **Complete Spotify Sign-In**.\n" +
         "Expires in 10 minutes. Tokens are encrypted and stored only for your Discord account.",
       data: {
         authorizeUrl: url,
@@ -1076,9 +1077,17 @@ export class MusicPlatform implements Platform {
         if (err instanceof SpotifyApiError) throw new PublicError(err.message);
         throw err;
       });
-    const profile = await spotify
-      .fetchProfile(tokens.accessToken)
-      .catch(() => undefined);
+    let profile: Awaited<ReturnType<typeof spotify.fetchProfile>> | undefined;
+    try {
+      profile = await spotify.fetchProfile(tokens.accessToken);
+    } catch (err) {
+      if (err instanceof SpotifyApiError && err.kind === "restricted") {
+        throw new PublicError(
+          "Spotify blocked this account in Development Mode (HTTP 403). Ask the bot owner to add your Spotify email under User Management in Spotify Developer Dashboard, or play public Spotify playlists directly without linking.",
+        );
+      }
+      profile = undefined;
+    }
     const prior = await this.store.db.spotifyAccount.findUnique({
       where: { userId: stored.userId },
       select: { encryptedRefresh: true },
@@ -1129,7 +1138,12 @@ export class MusicPlatform implements Platform {
     userId: string,
     rawInput: string,
   ): Promise<Result> {
-    const trimmed = rawInput.trim();
+    const trimmed = rawInput
+      .replace(/\r?\n/g, "")
+      .trim()
+      .replace(/^<(.+)>$/, "$1")
+      .replace(/^["']|["']$/g, "")
+      .trim();
     let code = "";
     let state = "";
     if (/^https?:\/\//i.test(trimmed)) {
@@ -1177,9 +1191,9 @@ export class MusicPlatform implements Platform {
         message:
           "Spotify account · Not connected\n" +
           (spotify?.oauthConfigured
-            ? "Run `/spotify connect` to link your own Spotify account for personal & collaborative playlists.\n"
+            ? "Run `/spotify connect` to link your own Spotify account for personal private playlists.\n"
             : "Spotify OAuth is not configured on this server yet.\n") +
-          "Single Spotify tracks, albums, artists, and CSV/TXT playlist imports work without linking.",
+          "Public Spotify playlists, tracks, albums, artists, and CSV/TXT playlist imports work without linking.",
         data: { connected: false },
       };
     }
@@ -1241,6 +1255,17 @@ export class MusicPlatform implements Platform {
       ) {
         const refreshed = await this.spotifyUserToken(userId, true);
         if (refreshed) return await fn(refreshed);
+      }
+      if (
+        err instanceof SpotifyApiError &&
+        (err.kind === "restricted" || err.status === 403) &&
+        token
+      ) {
+        try {
+          return await fn(undefined);
+        } catch {
+          throw err;
+        }
       }
       throw err;
     }

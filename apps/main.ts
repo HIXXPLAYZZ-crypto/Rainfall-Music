@@ -380,14 +380,18 @@ async function main() {
         web.close();
       });
     }
-    if (
-      env.SPOTIFY_REDIRECT_URI &&
-      isSpotifyLoopbackUri(env.SPOTIFY_REDIRECT_URI)
-    ) {
+    if (env.SPOTIFY_REDIRECT_URI) {
       const spUrl = new URL(env.SPOTIFY_REDIRECT_URI);
-      const spPort = spUrl.port ? Number(spUrl.port) : 80;
+      const loopback = isSpotifyLoopbackUri(env.SPOTIFY_REDIRECT_URI);
+      const spPort = loopback
+        ? spUrl.port
+          ? Number(spUrl.port)
+          : 80
+        : env.PORT;
       const samePort = env.DASHBOARD_ENABLED && spPort === env.PORT;
       if (!samePort && spPort >= 1024 && spPort <= 65535) {
+        const spHost =
+          !loopback && env.METRICS_HOST === "0.0.0.0" ? "0.0.0.0" : "127.0.0.1";
         const spServer = createSpotifyCallbackServer({
           origin: spUrl.origin,
           path: spUrl.pathname,
@@ -398,10 +402,10 @@ async function main() {
         spServer.on("error", (err) => {
           logger.warn(
             { err: err instanceof Error ? err.message : "listen error" },
-            "Spotify loopback OAuth listener unavailable; modal completion remains active",
+            "Spotify OAuth callback listener unavailable; modal completion remains active",
           );
         });
-        spServer.listen(spPort, "127.0.0.1");
+        spServer.listen(spPort, spHost);
         teardown.push(() => {
           spServer.closeAllConnections();
           spServer.close();

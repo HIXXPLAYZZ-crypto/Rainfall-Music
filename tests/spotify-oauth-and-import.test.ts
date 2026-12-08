@@ -353,14 +353,26 @@ describe("Spotify OAuth config, PKCE flow, encryption & error differentiation", 
       "https://open.spotify.com/track/0VjIjW4GlUZAMYd2vXMi3b",
     )!;
 
-    const noOAuth = new SpotifyClient({
+    const authRestrictedClient = new SpotifyClient({
       clientId: "cid",
       clientSecret: "csec",
-      fetchFn: vi.fn(
-        async () => new Response("unexpected", { status: 500 }),
-      ) as unknown as typeof fetch,
+      fetchFn: vi.fn(async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url === "https://accounts.spotify.com/api/token") {
+          return new Response(
+            JSON.stringify({
+              access_token: "cc-token",
+              expires_in: 3600,
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response("unauthorized", { status: 401 });
+      }) as unknown as typeof fetch,
     });
-    await expect(noOAuth.resolve(playlistTarget, 50)).rejects.toMatchObject({
+    await expect(
+      authRestrictedClient.resolve(playlistTarget, 50),
+    ).rejects.toMatchObject({
       name: "SpotifyApiError",
       kind: "auth_required",
       status: 401,
@@ -480,6 +492,14 @@ describe("Spotify OAuth config, PKCE flow, encryption & error differentiation", 
       client.resolve(playlistTarget, 50, "third-party-blocked"),
     ).rejects.toMatchObject({ kind: "restricted", status: 403 });
 
+    const unlinkedPublic = await client.resolve(playlistTarget, 50);
+    expect(unlinkedPublic.map((t) => t.title)).toEqual([
+      "Track One (2026 item)",
+      "Track Two (legacy track)",
+      "Track Three",
+    ]);
+    expect(authHeaderLog).toContain("Bearer cc-app-token");
+
     const ordered = await client.resolve(
       playlistTarget,
       50,
@@ -491,6 +511,14 @@ describe("Spotify OAuth config, PKCE flow, encryption & error differentiation", 
       "Track Three",
     ]);
     expect(authHeaderLog).toContain("Bearer valid-user-token");
+
+    const editorialTarget = parseSpotifyTarget(
+      "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M",
+    )!;
+    await expect(client.resolve(editorialTarget, 50)).rejects.toMatchObject({
+      kind: "restricted",
+      status: 404,
+    });
   });
 
   it("enforces per-Discord-user PKCE state binding, encrypts tokens at rest, and auto-refreshes expired tokens", async () => {
@@ -518,6 +546,15 @@ describe("Spotify OAuth config, PKCE flow, encryption & error differentiation", 
             (init?.headers as Record<string, string> | undefined)
               ?.authorization ?? "";
           if (url === "https://accounts.spotify.com/api/token") {
+            if (body.includes("grant_type=client_credentials")) {
+              return new Response(
+                JSON.stringify({
+                  access_token: "cc-app-token",
+                  expires_in: 3600,
+                }),
+                { status: 200 },
+              );
+            }
             if (body.includes("grant_type=authorization_code")) {
               exchangedCode = new URLSearchParams(body).get("code") ?? "";
               return new Response(
@@ -554,8 +591,25 @@ describe("Spotify OAuth config, PKCE flow, encryption & error differentiation", 
             );
           }
           if (url.includes("/playlists/") && url.includes("/items")) {
+            if (
+              url.includes("37i9dQZF1DXcBWIGoYBM5M") &&
+              auth === "Bearer cc-app-token"
+            ) {
+              return new Response("requires user auth", { status: 401 });
+            }
             if (auth === "Bearer user-a-access-1") {
               return new Response("expired", { status: 401 });
+            }
+            if (
+              url.includes("2fjCVJ2ROOc8QXlhk4ywug") &&
+              auth === "Bearer user-a-access-2"
+            ) {
+              return new Response(
+                JSON.stringify({
+                  error: { status: 403, message: "Forbidden" },
+                }),
+                { status: 403 },
+              );
             }
             return new Response(
               JSON.stringify({
@@ -680,7 +734,7 @@ describe("Spotify OAuth config, PKCE flow, encryption & error differentiation", 
       actorA,
       "spotify complete",
       {
-        redirect: `http://127.0.0.1:8888/auth/spotify/callback?code=auth-code-99&state=${state2}`,
+        redirect: ` <http://127.0.0.1:8888/auth/spotify/callback?code=auth-code-99&state=${state2}>\n`,
       },
       randomUUID(),
     );
@@ -743,6 +797,25 @@ describe("Spotify OAuth config, PKCE flow, encryption & error differentiation", 
     expect(statusRes.message).toContain("Tester A");
     expect(statusRes.message).not.toContain("user-a-access");
     expect(statusRes.message).not.toContain("user-a-refresh");
+
+    // User B plays public playlist directly without /spotify connect; User A falls back from 403 user token to Client Credentials too
+    const publicDirect = await platform.execute(
+      "guild-1",
+      actorB,
+      "play",
+      { query: "https://open.spotify.com/playlist/2fjCVJ2ROOc8QXlhk4ywug" },
+      randomUUID(),
+    );
+    expect(publicDirect.message).toContain("Owned Track 1");
+
+    const publicConnectedFallback = await platform.execute(
+      "guild-1",
+      actorA,
+      "play",
+      { query: "https://open.spotify.com/playlist/2fjCVJ2ROOc8QXlhk4ywug" },
+      randomUUID(),
+    );
+    expect(publicConnectedFallback.message).toContain("Owned Track 1");
 
     // Privacy delete removes SpotifyAccount tokens cleanly
     await platform.execute(

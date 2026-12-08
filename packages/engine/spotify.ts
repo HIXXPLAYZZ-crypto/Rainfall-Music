@@ -75,11 +75,17 @@ const tokenSchema = z.object({
 const spArtist = z.object({ name: z.string().min(1).max(200) });
 const spTrack = z.object({
   name: z.string().min(1).max(300),
-  duration_ms: z.number().int().nonnegative().optional(),
-  explicit: z.boolean().optional(),
-  is_playable: z.boolean().optional(),
-  external_ids: z.object({ isrc: z.string().optional() }).optional(),
-  album: z.object({ name: z.string().max(300).optional() }).optional(),
+  duration_ms: z.number().int().nonnegative().nullable().optional(),
+  explicit: z.boolean().nullable().optional(),
+  is_playable: z.boolean().nullable().optional(),
+  external_ids: z
+    .object({ isrc: z.string().nullable().optional() })
+    .nullable()
+    .optional(),
+  album: z
+    .object({ name: z.string().max(300).nullable().optional() })
+    .nullable()
+    .optional(),
   artists: z.array(spArtist).min(1),
 });
 const spAlbum = z.object({
@@ -120,7 +126,10 @@ export function isShortSpotifyUrl(input: string): boolean {
 }
 
 export function parseSpotifyTarget(input: string): SpotifyTarget | undefined {
-  const trimmed = input.trim();
+  const trimmed = input
+    .trim()
+    .replace(/^<(.+)>$/, "$1")
+    .trim();
   const uri = /^spotify:(track|album|playlist|artist):([A-Za-z0-9]{22})$/i.exec(
     trimmed,
   );
@@ -143,7 +152,7 @@ export function parseSpotifyTarget(input: string): SpotifyTarget | undefined {
   const host = u.hostname.toLowerCase();
   if (!TARGET_HOSTS.has(host)) return undefined;
   const m =
-    /^\/(?:intl-[a-z-]+\/)?(track|album|playlist|artist)\/([A-Za-z0-9]{22})$/i.exec(
+    /^\/(?:intl-[a-z-]+\/)?(track|album|playlist|artist)\/([A-Za-z0-9]{22})\/?$/i.exec(
       u.pathname,
     );
   if (!m) return undefined;
@@ -600,16 +609,20 @@ export class SpotifyClient {
             userAccessToken ? "token_invalid" : "auth_required",
             userAccessToken
               ? "Your Spotify authorization expired or was revoked. Run /spotify connect to re-link your account."
-              : "Spotify user authentication is required for this resource. Run /spotify connect first.",
+              : url.pathname.includes("/playlists/")
+                ? "This Spotify playlist requires linking your Spotify account with /spotify connect, or importing a CSV/TXT playlist via /queue import or the panel."
+                : "Spotify user authentication is required for this resource. Run /spotify connect first.",
           );
         }
         if (res.status === 403) {
           throw new SpotifyApiError(
             403,
             "restricted",
-            url.pathname.includes("/playlists/") || Boolean(userAccessToken)
-              ? "Spotify API policy denied access to this playlist (HTTP 403). In Spotify Development Mode, only playlists you own or collaborate on with an allowlisted Spotify account can be fetched via API. For third-party or editorial playlists, import a CSV or TXT file in /queue import or the control panel."
-              : "This Spotify resource is restricted by Spotify API access policy.",
+            url.pathname.includes("/playlists/") && !userAccessToken
+              ? "This Spotify playlist is private or restricted by Spotify API policy. Run /spotify connect if you own or collaborate on it, or import a CSV or TXT file in /queue import or the control panel."
+              : url.pathname.includes("/playlists/") || Boolean(userAccessToken)
+                ? "Spotify API policy denied access to this playlist (HTTP 403). In Spotify Development Mode, only playlists you own or collaborate on with an allowlisted Spotify account can be fetched via API. For third-party or editorial playlists, import a CSV or TXT file in /queue import or the control panel."
+                : "This Spotify resource is restricted by Spotify API access policy.",
           );
         }
         throw new SpotifyApiError(
@@ -720,19 +733,12 @@ export class SpotifyClient {
       }
       return out;
     }
-    // Playlist resolution uses /playlists/{id}/items (user OAuth required).
+    // Playlist resolution uses /playlists/{id}/items (tries Client Credentials for public playlists; user OAuth required for private/restricted playlists).
     if (!this.configured) {
       throw new SpotifyApiError(
         400,
         "config",
         "Spotify API credentials are not configured on this server.",
-      );
-    }
-    if (!userAccessToken) {
-      throw new SpotifyApiError(
-        401,
-        "auth_required",
-        "Spotify playlist playback requires linking your Spotify account with /spotify connect, or importing a CSV/TXT playlist via /queue import or the panel.",
       );
     }
     const out: SpotifyCredit[] = [];
@@ -742,7 +748,28 @@ export class SpotifyClient {
     while (next && out.length < cap) {
       if (seen.has(next)) break;
       seen.add(next);
-      const pageRaw = await this.apiGet(next, userAccessToken, signal);
+      let pageRaw: unknown;
+      try {
+        pageRaw = await this.apiGet(next, userAccessToken, signal);
+      } catch (err) {
+        if (err instanceof SpotifyApiError && err.status === 404) {
+          if (target.id.startsWith("37i9dQZF")) {
+            throw new SpotifyApiError(
+              404,
+              "restricted",
+              "Spotify restricts official curated/algorithmic playlists (such as Daily Mix or Today's Top Hits) from API access. Import a CSV or TXT tracklist via /queue import or the control panel, or play a public user playlist.",
+            );
+          }
+          if (!userAccessToken) {
+            throw new SpotifyApiError(
+              404,
+              "restricted",
+              "This Spotify playlist could not be loaded without sign-in (it may be private or removed). Run /spotify connect if you own or collaborate on it, or import a CSV or TXT file via /queue import or the panel.",
+            );
+          }
+        }
+        throw err;
+      }
       const page = spPage.parse(pageRaw);
       for (const entry of page.items) {
         if (!entry || typeof entry !== "object") continue;
