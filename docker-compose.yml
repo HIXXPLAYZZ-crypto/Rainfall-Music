@@ -130,7 +130,7 @@ services:
     logging: *logging
   migrate:
     <<: *app
-    command: [pnpm, migrate]
+    command: [./node_modules/.bin/prisma, migrate, deploy]
     networks: [private, egress]
     mem_limit: 512m
     cpus: "1.00"
