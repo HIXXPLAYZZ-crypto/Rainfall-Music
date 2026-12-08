@@ -77,7 +77,7 @@ plugins:
       countryCode: "${SPOTIFY_COUNTRY:IN}"
       playlistLoadLimit: 6
       albumLoadLimit: 6
-      resolveArtistsInSearch: true
+      resolveArtistsInSearch: false
       localFiles: false
-      preferPartnerApi: false
+      preferPartnerApi: true
       preferV1SearchApi: false
