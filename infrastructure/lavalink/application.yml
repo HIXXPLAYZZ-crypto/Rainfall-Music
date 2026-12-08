@@ -46,13 +46,19 @@ plugins:
     allowSearch: true
     allowDirectVideoIds: true
     allowDirectPlaylistIds: true
+    oauth:
+      enabled: ${YOUTUBE_OAUTH_ENABLED:false}
+      refreshToken: "${YOUTUBE_OAUTH_REFRESH_TOKEN:}"
     clients:
-      - MUSIC
+      - ANDROID_MUSIC
       - ANDROID_VR
+      - IOS
+      - MUSIC
       - MWEB
       - WEB
       - WEBEMBEDDED
       - TVHTML5_SIMPLY
+      - TV
   lavasrc:
     providers:
       - 'ytmsearch:"%ISRC%"'
@@ -70,7 +76,10 @@ plugins:
       tidal: false
       qobuz: false
       ytdlp: false
-      jiosaavn: false
+      jiosaavn: ${JIOSAAVN_ENABLED:false}
+    jiosaavn:
+      decryption:
+        secretKey: "${JIOSAAVN_SECRET_KEY:}"
     spotify:
       clientId: "${SPOTIFY_CLIENT_ID:}"
       clientSecret: "${SPOTIFY_CLIENT_SECRET:}"

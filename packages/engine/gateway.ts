@@ -19,7 +19,12 @@ import {
   type ProgressiveSearchResult,
   type SearchSource,
 } from "./providers.js";
-import { SpotifyClient, type SpotifyOptions } from "./spotify.js";
+import {
+  SpotifyClient,
+  type SpotifyOptions,
+  type SpotifyTokenCache,
+} from "./spotify.js";
+import { SoundCloudClient } from "./soundcloud.js";
 import {
   position,
   recommend as chooseRecommendation,
@@ -37,6 +42,7 @@ export interface AudioOptions {
   allowHttpSource?: boolean;
   media?: MediaOptions;
   musicBrainzContact?: string;
+  cache?: SpotifyTokenCache;
   spotify?: SpotifyOptions;
   onEnd(
     guildId: string,
@@ -63,6 +69,7 @@ type CircuitState = {
 
 export class AudioGateway {
   readonly spotify: SpotifyClient;
+  readonly soundcloud: SoundCloudClient;
   private readonly backend: Shoukaku;
   private readonly resolver: Resolver;
   private readonly configured: Map<string, AudioNode>;
@@ -109,7 +116,9 @@ export class AudioGateway {
           this.ranked(nodes, connection?.region ?? undefined)[0],
       },
     );
+    const sharedCache = options.cache ?? options.spotify?.cache;
     this.spotify = new SpotifyClient(options.spotify ?? {});
+    this.soundcloud = new SoundCloudClient({ cache: sharedCache });
     this.resolver = new Resolver(
       () =>
         this.ranked(this.backend.nodes).map((n) => ({
@@ -124,6 +133,7 @@ export class AudioGateway {
         : undefined,
       options.onCache,
       this.spotify,
+      this.soundcloud,
     );
     this.backend.on("ready", (name, resumed) =>
       this.background(this.ready(name, resumed)),
@@ -403,8 +413,15 @@ export class AudioGateway {
     requester: string,
     sources?: string[],
     spotifyUserToken?: string,
+    metadataOnly = false,
   ): Promise<Track[]> {
-    return this.resolver.search(query, requester, sources, spotifyUserToken);
+    return this.resolver.search(
+      query,
+      requester,
+      sources,
+      spotifyUserToken,
+      metadataOnly,
+    );
   }
   searchProgressive(
     query: string,

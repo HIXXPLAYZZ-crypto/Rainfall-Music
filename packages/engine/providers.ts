@@ -18,6 +18,11 @@ import {
   parseSpotifyTarget,
   type SpotifyClient,
 } from "./spotify.js";
+import {
+  isSoundCloudUrl,
+  type SoundCloudClient,
+  type SoundCloudTrack,
+} from "./soundcloud.js";
 import type { Track } from "./state.js";
 
 export interface ImportProgress {
@@ -38,7 +43,7 @@ export interface ProgressiveSearchResult {
 }
 
 export type SearchSource =
-  "soundcloud" | "youtube" | "ytmusic" | "spotify" | "deezer";
+  "soundcloud" | "youtube" | "ytmusic" | "spotify" | "deezer" | "jiosaavn";
 type Route = { source: string; identifier: string };
 const searchPrefixes: Record<SearchSource, string> = {
   soundcloud: "scsearch:",
@@ -46,6 +51,7 @@ const searchPrefixes: Record<SearchSource, string> = {
   ytmusic: "ytmsearch:",
   spotify: "spsearch:",
   deezer: "dzsearch:",
+  jiosaavn: "jssearch:",
 };
 
 const variantPenalties: readonly [RegExp, number][] = [
@@ -300,6 +306,7 @@ export class Resolver {
     { tracks: Track[]; until: number }
   >();
   private readonly pending = new Map<string, Promise<Track[]>>();
+  private readonly lavalinkScFailed = new Map<string, number>();
   constructor(
     private readonly select: () => ResolverNode[],
     private readonly sources: SearchSource[],
@@ -307,6 +314,7 @@ export class Resolver {
     private readonly catalog?: MusicBrainz,
     private readonly onCache?: (hit: boolean) => void,
     private readonly spotify?: SpotifyClient,
+    private readonly soundcloud?: SoundCloudClient,
   ) {}
   private stamp(tracks: Track[], requester: string): Track[] {
     return tracks.map((t) => ({
@@ -546,6 +554,7 @@ export class Resolver {
     requester: string,
     sources?: string[],
     spotifyUserToken?: string,
+    metadataOnly = false,
   ): Promise<Track[]> {
     const input = raw.trim();
     const order = (sources ?? this.sources).filter((s): s is SearchSource =>
@@ -560,6 +569,7 @@ export class Resolver {
       : "";
     const spTarget = parseSpotifyTarget(normalizedInput);
     const bypassCache =
+      metadataOnly ||
       Boolean(spotifyUserToken) ||
       spTarget?.kind === "playlist" ||
       isShortSpotifyUrl(normalizedInput);
@@ -575,13 +585,21 @@ export class Resolver {
       return this.stamp(cached.tracks, requester);
     }
     this.onCache?.(false);
-    let pending = this.pending.get(key);
+    let pending = metadataOnly ? undefined : this.pending.get(key);
     if (!pending) {
       if (this.pending.size >= 12)
         throw new Error("Music search is busy. Try again shortly.");
-      pending = this.load(input, order, false, spotifyUserToken).finally(() =>
-        this.pending.delete(key),
+      const job = this.load(
+        input,
+        order,
+        false,
+        spotifyUserToken,
+        metadataOnly,
       );
+      if (metadataOnly) {
+        return this.stamp(await job, requester);
+      }
+      pending = job.finally(() => this.pending.delete(key));
       this.pending.set(key, pending);
     }
     const tracks = await pending;
@@ -620,6 +638,7 @@ export class Resolver {
     signal?: AbortSignal,
     withinManifest = false,
     spotifyUserToken?: string,
+    metadataOnly = false,
   ): Promise<
     | { tracks: Track[] }
     | { manifest: string[] }
@@ -717,6 +736,30 @@ export class Resolver {
       return { credits: this.dedupeCredits(credits), nodes };
     }
 
+    if (
+      !withinManifest &&
+      isSoundCloudUrl(input) &&
+      this.soundcloud &&
+      this.media &&
+      nodes.some((n) => n.available.includes("local"))
+    ) {
+      const anyHealthyScNode = nodes.some(
+        (n) =>
+          n.available.includes("soundcloud") &&
+          (this.lavalinkScFailed.get(n.name) ?? 0) <= Date.now(),
+      );
+      if (!anyHealthyScNode || /\/sets\//i.test(input)) {
+        const scTracks = await this.soundcloud
+          .resolveUrl(input, maxPlaylist, signal)
+          .catch(() => []);
+        if (scTracks.length > 1) {
+          return {
+            manifest: scTracks.map((t) => t.permalinkUrl),
+          };
+        }
+      }
+    }
+
     const routes: Route[] = [];
     if (/^[a-z][a-z\d+.-]*:/i.test(input) || input.startsWith("//")) {
       const route = providerRoute(input);
@@ -746,7 +789,13 @@ export class Resolver {
         });
     }
     return {
-      tracks: await this.resolveRoutes(routes, nodes, undefined, input),
+      tracks: await this.resolveRoutes(
+        routes,
+        nodes,
+        undefined,
+        input,
+        metadataOnly,
+      ),
     };
   }
 
@@ -779,6 +828,7 @@ export class Resolver {
     order: SearchSource[],
     withinManifest = false,
     spotifyUserToken?: string,
+    metadataOnly = false,
   ): Promise<Track[]> {
     const prep = await this.prepareInput(
       input,
@@ -787,6 +837,7 @@ export class Resolver {
       undefined,
       withinManifest,
       spotifyUserToken,
+      metadataOnly,
     );
     if ("tracks" in prep) return prep.tracks;
     if ("manifest" in prep) {
@@ -844,27 +895,146 @@ export class Resolver {
       return [];
     }
   }
+  private toCandidateTrack(sc: SoundCloudTrack): Track {
+    return {
+      id: randomUUID(),
+      encoded: "",
+      title: clean(sc.title, 200) || "SoundCloud track",
+      artist: clean(sc.artist, 160) || "SoundCloud",
+      durationMs: sc.durationMs,
+      requestedBy: "",
+      source: "soundcloud",
+      isStream: false,
+      seekable: true,
+      url: sc.permalinkUrl,
+      ...(sc.artwork ? { artwork: sc.artwork } : {}),
+    };
+  }
+
+  private async resolveSoundCloudDirect(
+    identifier: string,
+    nodes: ResolverNode[],
+    credit?: Credit,
+    searchQuery?: string,
+    metadataOnly = false,
+  ): Promise<Track[]> {
+    if (!this.soundcloud || !this.media) return [];
+    const localNodes = nodes.filter((n) => n.available.includes("local"));
+    if (!localNodes.length && !metadataOnly) return [];
+
+    const scTracks = identifier.startsWith("scsearch:")
+      ? await this.soundcloud.search(identifier.slice(9), metadataOnly ? 10 : 8)
+      : await this.soundcloud.resolveUrl(identifier, 50);
+    if (!scTracks.length) return [];
+
+    const byUrl = new Map(scTracks.map((t) => [t.permalinkUrl, t]));
+    const candidates = scTracks.map((t) => this.toCandidateTrack(t));
+    let orderedCandidates = candidates;
+    if (credit) {
+      const match =
+        matchCredit(credit, candidates) ??
+        rankSearchTracks(
+          [credit.artist, credit.title].filter(Boolean).join(" "),
+          candidates,
+        ).find(
+          (t) =>
+            !credit.length || Math.abs(credit.length - t.durationMs) <= 25_000,
+        );
+      orderedCandidates = match ? [match] : rankSearchTracks("", candidates);
+    } else if (searchQuery) {
+      orderedCandidates = rankSearchTracks(searchQuery, candidates);
+    }
+
+    if (metadataOnly) {
+      return orderedCandidates.slice(0, 10);
+    }
+
+    const toMaterialize =
+      identifier.startsWith("scsearch:") || searchQuery || credit
+        ? orderedCandidates.slice(0, 2)
+        : orderedCandidates.slice(0, 10);
+
+    const out: Track[] = [];
+    for (const candidate of toMaterialize) {
+      const rawSc = candidate.url ? byUrl.get(candidate.url) : undefined;
+      if (!rawSc) continue;
+      let localPath: string;
+      try {
+        localPath = await this.soundcloud.acquireTrackAudio(rawSc, this.media);
+      } catch {
+        continue;
+      }
+      for (const node of localNodes.slice(0, 2)) {
+        try {
+          const res = await node.resolve(localPath);
+          if (res?.loadType === LoadType.TRACK && res.data) {
+            const loaded = normalize(res.data, "", "local");
+            out.push({
+              ...loaded,
+              title: candidate.title,
+              artist: candidate.artist,
+              durationMs:
+                loaded.durationMs > 0
+                  ? loaded.durationMs
+                  : candidate.durationMs,
+              source: "soundcloud",
+              url: candidate.url,
+              ...(candidate.artwork ? { artwork: candidate.artwork } : {}),
+              ...(credit?.album ? { album: credit.album } : {}),
+              ...(typeof credit?.explicit === "boolean"
+                ? { explicit: credit.explicit }
+                : {}),
+            });
+            break;
+          }
+        } catch {
+          // Try next local node
+        }
+      }
+      if (
+        out.length &&
+        (credit || searchQuery || identifier.startsWith("scsearch:"))
+      ) {
+        return out;
+      }
+    }
+    return out;
+  }
+
   private async resolveRoutes(
     routes: Route[],
     nodes: ResolverNode[],
     credit?: Credit,
     searchQuery?: string,
+    metadataOnly = false,
   ): Promise<Track[]> {
     let attempted = false;
     let failures = 0;
+    const now = Date.now();
     for (const route of routes) {
+      const isScRoute = route.source === "soundcloud";
+      const hasDirectSc =
+        isScRoute &&
+        Boolean(this.soundcloud && this.media) &&
+        (metadataOnly || nodes.some((n) => n.available.includes("local")));
+
       for (const node of nodes
         .filter((n) => n.available.includes(route.source))
         .slice(0, 2)) {
+        if (isScRoute && (this.lavalinkScFailed.get(node.name) ?? 0) > now) {
+          continue;
+        }
         attempted = true;
         let response: LavalinkResponse | undefined;
         try {
           response = await node.resolve(route.identifier);
         } catch {
+          if (isScRoute) this.lavalinkScFailed.set(node.name, now + 900_000);
           failures++;
           continue;
         }
         if (response?.loadType === LoadType.ERROR) {
+          if (isScRoute) this.lavalinkScFailed.set(node.name, now + 900_000);
           failures++;
           continue;
         }
@@ -912,6 +1082,22 @@ export class Resolver {
             return rankSearchTracks(searchQuery, tracks);
           }
           return tracks;
+        }
+      }
+
+      if (hasDirectSc) {
+        attempted = true;
+        try {
+          const scResolved = await this.resolveSoundCloudDirect(
+            route.identifier,
+            nodes,
+            credit,
+            searchQuery,
+            metadataOnly,
+          );
+          if (scResolved.length) return scResolved;
+        } catch {
+          failures++;
         }
       }
     }

@@ -148,6 +148,10 @@ async function main() {
           maxBytes: env.MEDIA_MAX_BYTES,
         }
       : undefined,
+    cache: {
+      get: (k: string) => cache.key(k),
+      set: (k: string, v: string, ttl: number) => cache.put(k, v, ttl),
+    },
     ...(env.MUSICBRAINZ_CONTACT
       ? { musicBrainzContact: env.MUSICBRAINZ_CONTACT }
       : {}),
@@ -207,6 +211,25 @@ async function main() {
     count: metrics.command,
     cacheHit: metrics.cache,
     spotifySecret: spotifyTokenSecret(env),
+    onPlaybackNotice: async (g, vcId, fallbackId, message) => {
+      const guild = client.guilds.cache.get(g);
+      const targetId = fallbackId ?? vcId;
+      const channel = targetId ? guild?.channels.cache.get(targetId) : null;
+      if (
+        !channel?.isTextBased() ||
+        !channel.isSendable() ||
+        !guild?.members.me ||
+        !channel
+          .permissionsFor(guild.members.me)
+          ?.has([P.ViewChannel, P.SendMessages])
+      ) {
+        return;
+      }
+      await channel.send({
+        content: message.slice(0, 1800),
+        allowedMentions: { parse: [] },
+      });
+    },
     lyrics: {
       directory: env.LYRICS_DIRECTORY,
       endpoint: env.LYRICS_ENDPOINT,

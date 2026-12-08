@@ -74,6 +74,7 @@ export interface Audio {
     requester: string,
     sources?: string[],
     spotifyUserToken?: string,
+    metadataOnly?: boolean,
   ): Promise<Track[]>;
   searchProgressive?(
     query: string,
@@ -120,6 +121,12 @@ export interface Hooks {
   metric?(name: string, seconds: number): void;
   count?(command: string, ok: boolean): void;
   cacheHit?(layer: string, hit: boolean): void;
+  onPlaybackNotice?(
+    guildId: string,
+    voiceChannelId: string | null,
+    fallbackChannelId: string | null,
+    message: string,
+  ): Promise<void>;
 }
 
 const personal = (c: string) =>
@@ -198,6 +205,9 @@ export class MusicPlatform implements Platform {
     { controller: AbortController; progress: ImportProgress }
   >();
   private readonly spotifyRefreshes = new Map<string, Promise<string>>();
+  private readonly sourceFailovers = new Set<string>();
+  private readonly manualStopAt = new Map<string, number>();
+  private readonly noticeThrottle = new Map<string, number>();
   private readonly retryTimer: ReturnType<typeof setInterval>;
   private closed = false;
 
@@ -530,13 +540,140 @@ export class MusicPlatform implements Platform {
     );
   }
 
+  private emitPlaybackNotice(
+    guildId: string,
+    voiceChannelId: string | null,
+    fallbackChannelId: string | null,
+    message: string,
+  ) {
+    if (!this.hooks.onPlaybackNotice || this.closed) return;
+    const now = Date.now();
+    if ((this.noticeThrottle.get(guildId) ?? 0) > now) return;
+    this.noticeThrottle.set(guildId, now + 15_000);
+    if (this.noticeThrottle.size > 500) {
+      this.noticeThrottle.delete(this.noticeThrottle.keys().next().value!);
+    }
+    void this.hooks
+      .onPlaybackNotice(guildId, voiceChannelId, fallbackChannelId, message)
+      .catch((e) => this.hooks.log("playback.notice", e));
+  }
+
+  private async recoverFailedPlayback(
+    id: string,
+    failedTrack: Track,
+    voiceChannelId: string,
+    settings: Settings,
+    warningMsg: string,
+  ): Promise<void> {
+    const failedSource =
+      failedTrack.source === "ytmusic" ? "youtube" : failedTrack.source;
+    const isFailedFamily = (s: string) =>
+      s === failedTrack.source ||
+      s === failedSource ||
+      (failedSource === "youtube" && (s === "youtube" || s === "ytmusic"));
+    const candidateSources = settings.searchSources.filter(
+      (s) => s !== "spotify" && !isFailedFamily(s),
+    );
+    if (
+      failedSource !== "soundcloud" &&
+      !candidateSources.includes("soundcloud")
+    ) {
+      candidateSources.push("soundcloud");
+    }
+    if (!candidateSources.length) {
+      this.emitPlaybackNotice(
+        id,
+        voiceChannelId,
+        settings.fallbackChannelId,
+        warningMsg,
+      );
+      return;
+    }
+
+    const query = [failedTrack.artist, failedTrack.title]
+      .filter((p) => p && !/^unknown artist$/i.test(p))
+      .join(" ")
+      .slice(0, 200);
+    if (!query) return;
+
+    const startedAt = Date.now();
+    let replacement: Track | undefined;
+    try {
+      const results = await this.audio.search(
+        query,
+        failedTrack.requestedBy,
+        candidateSources,
+      );
+      replacement = results.find(
+        (t) =>
+          Boolean(t.encoded) &&
+          (settings.allowExplicit || t.explicit === false),
+      );
+    } catch {
+      replacement = undefined;
+    }
+
+    if (!replacement) {
+      this.emitPlaybackNotice(
+        id,
+        voiceChannelId,
+        settings.fallbackChannelId,
+        `Playback failed for **${failedTrack.title.slice(0, 80)}** (${warningMsg.replace(/^Playback failed:\s*/i, "")}). No fallback stream was found; try another song or \`/setup sources\`.`,
+      );
+      return;
+    }
+
+    await this.serial(id, async () => {
+      if (this.closed || (this.manualStopAt.get(id) ?? 0) >= startedAt) return;
+      const recovered = await this.store.transaction(id, async (tx) => {
+        const snap = await this.store.read(id, tx);
+        if (!snap.state.voiceChannelId) return;
+        const freshTrack: Track = { ...replacement!, id: randomUUID() };
+        const next = transition(
+          snap.state,
+          { type: "add", tracks: [freshTrack], next: true },
+          Date.now(),
+          snap.settings,
+        );
+        const rev = await this.store.persist(tx, id, next);
+        return {
+          before: snap.state,
+          next,
+          settings: snap.settings,
+          revision: rev ?? snap.revision + 1,
+        };
+      });
+      if (!recovered) return;
+      this.cacheSnapshot(id, {
+        state: recovered.next,
+        settings: recovered.settings,
+        revision: recovered.revision,
+      });
+      this.warnings.set(
+        id,
+        "Switched to alternate stream: " + replacement!.title.slice(0, 80),
+      );
+      await this.apply(id, recovered.next, recovered.before);
+    });
+  }
+
   async ended(
     id: string,
     trackId: string,
     reason: "finished" | "failed",
     detail?: string,
   ) {
+    let failoverTask:
+      | {
+          track: Track;
+          voiceChannelId: string;
+          settings: Settings;
+          warningMsg: string;
+        }
+      | undefined;
     await this.serial(id, async () => {
+      const sample = this.samples.get(id);
+      const playedMs = sample?.id === trackId ? sample.total : 0;
       const pre = this.prefetch.get(id);
       const candidate =
         reason === "finished" && pre?.id === trackId ? await pre.track : null;
@@ -579,19 +716,47 @@ export class MusicPlatform implements Platform {
             .replace(/\s+/g, " ")
             .trim()
             .slice(0, 120);
-          this.warnings.set(
-            id,
+          const warningMsg =
             safe &&
-              !/(exception|stack|at\s+\w+\.|ECONN|ERR_|:\d{2,5})/i.test(safe)
+            !/(exception|stack|at\s+\w+\.|ECONN|ERR_|:\d{2,5})/i.test(safe)
               ? "Playback failed: " + safe
-              : "This track is unavailable. Advancing to the next track.",
-          );
+              : "This track is unavailable. Advancing to the next track.";
+          this.warnings.set(id, warningMsg);
+
+          if (
+            playedMs < 15_000 &&
+            !this.sourceFailovers.has(trackId) &&
+            result.before.current &&
+            result.before.voiceChannelId
+          ) {
+            this.sourceFailovers.add(trackId);
+            if (this.sourceFailovers.size > 500) {
+              this.sourceFailovers.delete(
+                this.sourceFailovers.values().next().value!,
+              );
+            }
+            failoverTask = {
+              track: result.before.current,
+              voiceChannelId: result.before.voiceChannelId,
+              settings: result.settings,
+              warningMsg,
+            };
+          }
         } else {
           this.warnings.delete(id);
         }
         await this.apply(id, result.next, result.before);
       }
     });
+    if (failoverTask) {
+      void this.recoverFailedPlayback(
+        id,
+        failoverTask.track,
+        failoverTask.voiceChannelId,
+        failoverTask.settings,
+        failoverTask.warningMsg,
+      ).catch((e) => this.hooks.log("playback.failover", e));
+    }
   }
 
   private async account(
@@ -634,6 +799,7 @@ export class MusicPlatform implements Platform {
   }
 
   voiceGone(id: string, old: string) {
+    this.manualStopAt.set(id, Date.now());
     this.cancelImport(id);
     return this.voiceChange(id, old, { type: "leave" });
   }
@@ -667,8 +833,10 @@ export class MusicPlatform implements Platform {
     actor: string,
     s: Settings,
     spotifyUserToken?: string,
+    metadataOnly = false,
   ) {
-    const cacheable = !URL.canParse(query) && !spotifyUserToken;
+    const cacheable =
+      !URL.canParse(query) && !spotifyUserToken && !metadataOnly;
     const cacheTerm = cacheable ? query.toLowerCase() : query;
     const key = this.cache.searchKey(cacheTerm, s.searchSources);
     let tracks: Track[];
@@ -686,6 +854,7 @@ export class MusicPlatform implements Platform {
         actor,
         s.searchSources,
         spotifyUserToken,
+        metadataOnly,
       );
       this.hooks.metric?.("search", (performance.now() - start) / 1000);
       if (cacheable && tracks.length) {
@@ -1198,11 +1367,12 @@ export class MusicPlatform implements Platform {
         progressive: progressive.continueLoading ? progressive : undefined,
       };
     }
+    const isSearch = cmd === "search";
     const tracks = isSpotifyQuery
       ? await this.runWithSpotifyToken(user, (spotifyUserToken) =>
-          this.lookup(query, user, s, spotifyUserToken),
+          this.lookup(query, user, s, spotifyUserToken, isSearch),
         )
-      : await this.lookup(query, user, s);
+      : await this.lookup(query, user, s, undefined, isSearch);
     return {
       tracks:
         cmd === "search" || URL.canParse(query) || /^spotify:/i.test(trimmed)
@@ -1729,6 +1899,7 @@ export class MusicPlatform implements Platform {
               ops = actions(cmd, a, before, actor, selected);
             }
             if (["stop", "clear", "leave"].includes(cmd)) {
+              this.manualStopAt.set(id, Date.now());
               this.cancelImport(id);
             }
             let next = before;
@@ -2087,6 +2258,9 @@ export class MusicPlatform implements Platform {
     this.snapshots.clear();
     this.panels.clear();
     this.warnings.clear();
+    this.sourceFailovers.clear();
+    this.manualStopAt.clear();
+    this.noticeThrottle.clear();
     this.changes.removeAllListeners();
   }
 }

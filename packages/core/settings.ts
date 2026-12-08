@@ -257,11 +257,18 @@ export function configure(
       if (
         !sources.length ||
         !sources.every((x) =>
-          ["youtube", "ytmusic", "soundcloud", "spotify", "deezer"].includes(x),
+          [
+            "youtube",
+            "ytmusic",
+            "soundcloud",
+            "spotify",
+            "deezer",
+            "jiosaavn",
+          ].includes(x),
         )
       ) {
         throw new PublicError(
-          "Use soundcloud, youtube, ytmusic, spotify or deezer.",
+          "Use soundcloud, youtube, ytmusic, spotify, deezer or jiosaavn.",
         );
       }
       p.searchSources = sources;

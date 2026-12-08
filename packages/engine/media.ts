@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import {
@@ -8,18 +9,23 @@ import {
   unlink,
   utimes,
   link,
+  writeFile,
 } from "node:fs/promises";
 import type { IncomingMessage } from "node:http";
 import { get } from "node:https";
 import { isIP } from "node:net";
 import path from "node:path";
+import { promisify } from "node:util";
 import ipaddr from "ipaddr.js";
+
+const execFileAsync = promisify(execFile);
 
 export interface MediaOptions {
   directory: string;
   nodeDirectory: string;
   maxBytes?: number;
   maxDiskBytes?: number;
+  remux?: (inputPath: string, outputPath: string) => Promise<void>;
 }
 export function checkedUrl(raw: string): URL {
   if (raw.length > 4096 || /[\x00-\x20\\]/.test(raw))
@@ -160,6 +166,119 @@ export class MediaStore {
     this.maxDiskBytes = options.maxDiskBytes ?? 1024 ** 3;
     if (this.maxBytes <= 0 || this.maxDiskBytes < this.maxBytes)
       throw new Error("Invalid media spool limits.");
+  }
+  get maxFileBytes(): number {
+    return this.maxBytes;
+  }
+  private streamFileName(cacheKey: string, ext: string): string {
+    const hex = createHash("sha256").update(cacheKey).digest("hex");
+    return `sc-${hex}.${ext}`;
+  }
+  private nodePathFor(name: string): string {
+    const dir = this.options.nodeDirectory;
+    return dir.endsWith("/") ? dir + name : dir + "/" + name;
+  }
+  async cachedPath(
+    cacheKey: string,
+    ext: "m4a" | "mp3" | "ogg" = "m4a",
+  ): Promise<string | undefined> {
+    const name = this.streamFileName(cacheKey, ext);
+    const full = path.join(this.options.directory, name);
+    try {
+      const st = await stat(full);
+      if (st.isFile() && st.size > 1024) {
+        await utimes(full, new Date(), new Date()).catch(() => {});
+        return this.nodePathFor(name);
+      }
+    } catch {
+      // Cache miss
+    }
+    return undefined;
+  }
+  private async trimStreamCache(neededBytes: number): Promise<void> {
+    const { directory } = this.options;
+    await mkdir(directory, { recursive: true });
+    const entries = await readdir(directory, { withFileTypes: true });
+    const streamFiles: { path: string; size: number; mtimeMs: number }[] = [];
+    let total = 0;
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      const full = path.join(directory, entry.name);
+      const st = await stat(full).catch(() => null);
+      if (!st) continue;
+      total += st.size;
+      if (entry.name.startsWith("sc-")) {
+        streamFiles.push({ path: full, size: st.size, mtimeMs: st.mtimeMs });
+      }
+    }
+    streamFiles.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    const targetMax = Math.max(this.maxBytes, this.maxDiskBytes - neededBytes);
+    for (const f of streamFiles) {
+      if (total <= targetMax) break;
+      await unlink(f.path).catch(() => {});
+      total -= f.size;
+    }
+  }
+  async storeStreamedAudio(
+    cacheKey: string,
+    data: Buffer,
+    opts?: { remuxMp4?: boolean; ext?: "m4a" | "mp3" | "ogg" },
+  ): Promise<string> {
+    const ext = opts?.ext ?? "m4a";
+    if (!data.length || data.length > this.maxBytes) {
+      throw new Error("Streamed audio exceeds configured size limit.");
+    }
+    const existing = await this.cachedPath(cacheKey, ext);
+    if (existing) return existing;
+
+    const { directory } = this.options;
+    await this.trimStreamCache(data.length * 2);
+    const name = this.streamFileName(cacheKey, ext);
+    const destination = path.join(directory, name);
+    const tempRaw = path.join(directory, "." + randomUUID() + ".raw");
+    const tempOut = path.join(directory, "." + randomUUID() + "." + ext);
+
+    try {
+      await writeFile(tempRaw, data, { mode: 0o644 });
+      if (opts?.remuxMp4) {
+        if (this.options.remux) {
+          await this.options.remux(tempRaw, tempOut);
+        } else {
+          await execFileAsync(
+            "ffmpeg",
+            [
+              "-y",
+              "-f",
+              "mp4",
+              "-i",
+              tempRaw,
+              "-c",
+              "copy",
+              "-movflags",
+              "+faststart",
+              tempOut,
+            ],
+            { timeout: 15_000, maxBuffer: 1024 * 1024 },
+          );
+        }
+        try {
+          await link(tempOut, destination);
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+        }
+      } else {
+        try {
+          await link(tempRaw, destination);
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+        }
+      }
+      await utimes(destination, new Date(), new Date()).catch(() => {});
+      return this.nodePathFor(name);
+    } finally {
+      await unlink(tempRaw).catch(() => {});
+      await unlink(tempOut).catch(() => {});
+    }
   }
   async acquire(raw: string): Promise<string> {
     if (this.active >= 3)

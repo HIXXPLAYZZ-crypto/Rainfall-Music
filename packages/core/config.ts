@@ -183,7 +183,14 @@ export function configFrom(raw: NodeJS.ProcessEnv) {
   if (
     !sources.length ||
     !sources.every((x) =>
-      ["soundcloud", "youtube", "ytmusic", "spotify", "deezer"].includes(x),
+      [
+        "soundcloud",
+        "youtube",
+        "ytmusic",
+        "spotify",
+        "deezer",
+        "jiosaavn",
+      ].includes(x),
     )
   )
     throw Error("Check SEARCH_SOURCES.");
