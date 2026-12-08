@@ -330,7 +330,7 @@ describe("provider routing and downstream boundary", () => {
         "https://open.spotify.com/album/4yP0hdKOZPNshxUOjY0cZj",
         "u1",
       ),
-    ).rejects.toThrow("SPOTIFY_CLIENT_ID");
+    ).rejects.toThrow("Spotify's API policy");
   });
 
   it("falls back to oEmbed search for single Spotify track URLs when LavaSrc is unavailable", async () => {

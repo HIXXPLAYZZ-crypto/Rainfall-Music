@@ -363,7 +363,7 @@ export class Resolver {
       }
       if (isSpotify && kind) {
         throw new Error(
-          "Spotify playlist and album imports require configured Spotify API credentials (SPOTIFY_CLIENT_ID / SPOTIFY_CLIENT_SECRET) on Lavalink.",
+          "This Spotify album or playlist is restricted by Spotify's API policy (check SPOTIFY_CLIENT_ID / Extended Quota Mode, or use a track URL or search query).",
         );
       }
     }

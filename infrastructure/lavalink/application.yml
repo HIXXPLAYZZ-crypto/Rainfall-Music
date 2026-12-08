@@ -79,5 +79,5 @@ plugins:
       albumLoadLimit: 6
       resolveArtistsInSearch: false
       localFiles: false
-      preferPartnerApi: true
+      preferPartnerApi: false
       preferV1SearchApi: false
