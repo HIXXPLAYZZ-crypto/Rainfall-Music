@@ -10,6 +10,10 @@ export interface DashboardOptions {
     take(key: string): Promise<string | null>;
     del(key: string): Promise<void>;
   };
+  spotifyCallback?: (params: {
+    code: string;
+    state: string;
+  }) => Promise<{ message: string }>;
   log?: (event: string, requestId: string) => void;
 }
 

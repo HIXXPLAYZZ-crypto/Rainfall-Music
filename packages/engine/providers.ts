@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   LoadType,
   Rest,
@@ -323,6 +323,7 @@ export class Resolver {
       sources?: string[];
       maxPlaylist?: number;
       signal?: AbortSignal;
+      spotifyUserToken?: string;
     },
   ): Promise<ProgressiveSearchResult> {
     const input = raw.trim();
@@ -338,64 +339,17 @@ export class Resolver {
       order,
       maxPlaylist,
       opts?.signal,
+      false,
+      opts?.spotifyUserToken,
     );
     if ("tracks" in prep) {
       return { initial: this.stamp(prep.tracks, requester) };
     }
     if ("manifest" in prep) {
-      const entries = prep.manifest.slice(0, maxPlaylist);
-      let firstIdx = -1;
-      let firstTrack: Track | undefined;
-      for (let i = 0; i < entries.length; i++) {
-        if (opts?.signal?.aborted) break;
-        try {
-          const [t] = await this.load(entries[i]!, order, true);
-          if (t) {
-            firstIdx = i;
-            firstTrack = t;
-            break;
-          }
-        } catch {
-          // Continue scanning until the first playable entry succeeds.
-        }
-      }
-      if (!firstTrack) {
-        throw new Error("A playlist item is unavailable.");
-      }
-      const total = entries.length;
-      const startFrom = firstIdx + 1;
-      return {
-        initial: this.stamp([firstTrack], requester),
-        totalExpected: total,
-        continueLoading:
-          startFrom >= total
-            ? undefined
-            : async (hooks) => {
-                let loaded = 1;
-                let skipped = firstIdx;
-                const cap = Math.min(total, hooks.maxQueue ?? total);
-                for (let i = startFrom; i < total && loaded < cap; i++) {
-                  if (hooks.signal?.aborted || opts?.signal?.aborted) break;
-                  try {
-                    const [t] = await this.load(entries[i]!, order, true);
-                    if (t) {
-                      loaded++;
-                      await hooks.onBatch(this.stamp([t], requester), {
-                        total,
-                        loaded,
-                        skipped,
-                        active: true,
-                      });
-                    } else {
-                      skipped++;
-                    }
-                  } catch {
-                    skipped++;
-                  }
-                }
-                hooks.onProgress?.({ total, loaded, skipped, active: false });
-              },
-      };
+      const entries = prep.manifest
+        .slice(0, maxPlaylist)
+        .map((query) => ({ query }));
+      return this.progressiveEntries(entries, order, requester, true, opts);
     }
 
     const credits = prep.credits;
@@ -405,40 +359,131 @@ export class Resolver {
       const single = await this.resolveCreditTrack(credit, order, prep.nodes);
       return { initial: this.stamp(single ? [single] : [], requester) };
     }
+    return this.progressiveEntries(
+      credits.map((credit) => ({ credit })),
+      order,
+      requester,
+      false,
+      opts,
+      prep.nodes,
+    );
+  }
 
-    // Multi-credit progressive import: start playback on first playable track.
-    let firstIdx = -1;
-    let firstTrack: Track | undefined;
-    for (let i = 0; i < credits.length; i++) {
-      if (opts?.signal?.aborted) break;
+  async resolveImport(
+    items: Array<{ query?: string; credit?: Credit }>,
+    requester: string,
+    opts?: {
+      sources?: string[];
+      maxPlaylist?: number;
+      signal?: AbortSignal;
+    },
+  ): Promise<ProgressiveSearchResult> {
+    const order = (opts?.sources ?? this.sources).filter(
+      (s): s is SearchSource => this.sources.includes(s as SearchSource),
+    );
+    const maxPlaylist = Math.max(1, Math.min(500, opts?.maxPlaylist ?? 250));
+    return this.progressiveEntries(
+      items.slice(0, maxPlaylist),
+      order,
+      requester,
+      false,
+      opts,
+    );
+  }
+
+  private async resolveProgressiveItem(
+    item: { query?: string; credit?: Credit },
+    order: SearchSource[],
+    withinManifest: boolean,
+    nodes?: ResolverNode[],
+  ): Promise<Track[]> {
+    if (item.credit) {
       const resolved = await this.resolveCreditTrack(
-        credits[i]!,
+        item.credit,
         order,
-        prep.nodes,
+        nodes ?? this.select(),
       );
-      if (resolved) {
+      return resolved ? [resolved] : [];
+    }
+    if (item.query) {
+      try {
+        const tracks = await this.load(item.query, order, withinManifest);
+        if (withinManifest) return tracks.slice(0, 1);
+        return URL.canParse(item.query) || /^spotify:/i.test(item.query)
+          ? tracks
+          : tracks.slice(0, 1);
+      } catch {
+        return [];
+      }
+    }
+    return [];
+  }
+
+  private async progressiveEntries(
+    entries: Array<{ query?: string; credit?: Credit }>,
+    order: SearchSource[],
+    requester: string,
+    withinManifest: boolean,
+    opts?: { signal?: AbortSignal },
+    initialNodes?: ResolverNode[],
+  ): Promise<ProgressiveSearchResult> {
+    if (!entries.length) return { initial: [] };
+    if (entries.length === 1) {
+      const tracks = await this.resolveProgressiveItem(
+        entries[0]!,
+        order,
+        withinManifest,
+        initialNodes,
+      );
+      if (!tracks.length) {
+        throw new Error(
+          withinManifest
+            ? "A playlist item is unavailable."
+            : "No playable tracks could be matched from this collection.",
+        );
+      }
+      return { initial: this.stamp(tracks, requester) };
+    }
+
+    let firstIdx = -1;
+    let firstTracks: Track[] = [];
+    for (let i = 0; i < entries.length; i++) {
+      if (opts?.signal?.aborted) break;
+      const found = await this.resolveProgressiveItem(
+        entries[i]!,
+        order,
+        withinManifest,
+        initialNodes,
+      );
+      if (found.length) {
         firstIdx = i;
-        firstTrack = resolved;
+        firstTracks = found;
         break;
       }
     }
-    if (!firstTrack) {
+    if (!firstTracks.length) {
       throw new Error(
-        "No playable tracks could be matched from this collection.",
+        withinManifest
+          ? "A playlist item is unavailable."
+          : "No playable tracks could be matched from this collection.",
       );
     }
-    const total = credits.length;
+
+    const total = entries.length;
     const startFrom = firstIdx + 1;
     return {
-      initial: this.stamp([firstTrack], requester),
+      initial: this.stamp(firstTracks, requester),
       totalExpected: total,
       continueLoading:
         startFrom >= total
           ? undefined
           : async (hooks) => {
-              let loaded = 1;
+              let loaded = firstTracks.length;
               let skipped = firstIdx;
-              const cap = Math.min(total, hooks.maxQueue ?? total);
+              const cap = Math.min(
+                total + firstTracks.length,
+                hooks.maxQueue ?? total * 5,
+              );
               const chunkSize = 6;
               for (
                 let offset = startFrom;
@@ -446,15 +491,11 @@ export class Resolver {
                 offset += chunkSize
               ) {
                 if (hooks.signal?.aborted || opts?.signal?.aborted) break;
-                const remainingBudget = cap - loaded;
-                const slice = credits.slice(
+                const slice = entries.slice(
                   offset,
-                  Math.min(
-                    total,
-                    offset + Math.min(chunkSize, remainingBudget),
-                  ),
+                  Math.min(total, offset + chunkSize),
                 );
-                const results = new Array<Track | undefined>(slice.length);
+                const results = new Array<Track[]>(slice.length);
                 let cursor = 0;
                 const workerCount = Math.min(4, slice.length);
                 await Promise.all(
@@ -463,20 +504,23 @@ export class Resolver {
                       if (hooks.signal?.aborted || opts?.signal?.aborted)
                         return;
                       const idx = cursor++;
-                      results[idx] = await this.resolveCreditTrack(
+                      results[idx] = await this.resolveProgressiveItem(
                         slice[idx]!,
                         order,
-                        this.select(),
+                        withinManifest,
                       );
                     }
                   }),
                 );
                 if (hooks.signal?.aborted || opts?.signal?.aborted) break;
                 const resolvedBatch: Track[] = [];
-                for (const item of results) {
-                  if (item) {
-                    resolvedBatch.push(item);
-                    loaded++;
+                for (const itemTracks of results) {
+                  if (itemTracks?.length) {
+                    for (const t of itemTracks) {
+                      if (loaded >= cap) break;
+                      resolvedBatch.push(t);
+                      loaded++;
+                    }
                   } else {
                     skipped++;
                   }
@@ -501,6 +545,7 @@ export class Resolver {
     raw: string,
     requester: string,
     sources?: string[],
+    spotifyUserToken?: string,
   ): Promise<Track[]> {
     const input = raw.trim();
     const order = (sources ?? this.sources).filter((s): s is SearchSource =>
@@ -510,11 +555,19 @@ export class Resolver {
       /^[a-z][a-z\d+.-]*:/i.test(input) || input.startsWith("//")
         ? input
         : input.toLowerCase();
-    const key = JSON.stringify([order, normalizedInput]);
+    const tokenScope = spotifyUserToken
+      ? createHash("sha256").update(spotifyUserToken).digest("hex").slice(0, 12)
+      : "";
+    const spTarget = parseSpotifyTarget(normalizedInput);
+    const bypassCache =
+      Boolean(spotifyUserToken) ||
+      spTarget?.kind === "playlist" ||
+      isShortSpotifyUrl(normalizedInput);
+    const key = JSON.stringify([order, normalizedInput, tokenScope]);
     if (!input || input.length > 4096 || /[\p{Cc}]/u.test(input)) {
       throw new Error("Enter a song name or a public HTTPS URL.");
     }
-    const cached = this.cache.get(key);
+    const cached = bypassCache ? undefined : this.cache.get(key);
     if (cached && cached.until > Date.now()) {
       this.cache.delete(key);
       this.cache.set(key, cached);
@@ -526,11 +579,14 @@ export class Resolver {
     if (!pending) {
       if (this.pending.size >= 12)
         throw new Error("Music search is busy. Try again shortly.");
-      pending = this.load(input, order).finally(() => this.pending.delete(key));
+      pending = this.load(input, order, false, spotifyUserToken).finally(() =>
+        this.pending.delete(key),
+      );
       this.pending.set(key, pending);
     }
     const tracks = await pending;
     if (
+      !bypassCache &&
       tracks.length &&
       tracks.length <= 25 &&
       !input.includes("?") &&
@@ -563,6 +619,7 @@ export class Resolver {
     maxPlaylist = 250,
     signal?: AbortSignal,
     withinManifest = false,
+    spotifyUserToken?: string,
   ): Promise<
     | { tracks: Track[] }
     | { manifest: string[] }
@@ -604,38 +661,15 @@ export class Resolver {
           const credits = await this.spotify.resolve(
             spTarget,
             maxPlaylist,
-            undefined,
+            spotifyUserToken,
             signal,
           );
           return { credits: this.dedupeCredits(credits), nodes };
         } catch (err) {
-          if (
-            spTarget.kind === "playlist" &&
-            err instanceof SpotifyApiError &&
-            err.kind === "restricted" &&
-            nodes.some((n) => n.available.includes("spotify"))
-          ) {
-            try {
-              const direct = await this.resolveRoutes(
-                [{ source: "spotify", identifier: spTarget.canonicalUrl }],
-                nodes,
-              );
-              if (direct.length) return { tracks: direct };
-            } catch {
-              // Fall through to surface accurate restriction message.
-            }
-          }
           if (err instanceof SpotifyApiError) {
-            if (
-              err.kind === "restricted" ||
-              err.kind === "rate_limit" ||
-              err.kind === "not_found"
-            ) {
-              throw err;
-            }
-          } else {
             throw err;
           }
+          throw err;
         }
       }
     }
@@ -744,6 +778,7 @@ export class Resolver {
     input: string,
     order: SearchSource[],
     withinManifest = false,
+    spotifyUserToken?: string,
   ): Promise<Track[]> {
     const prep = await this.prepareInput(
       input,
@@ -751,6 +786,7 @@ export class Resolver {
       250,
       undefined,
       withinManifest,
+      spotifyUserToken,
     );
     if ("tracks" in prep) return prep.tracks;
     if ("manifest" in prep) {

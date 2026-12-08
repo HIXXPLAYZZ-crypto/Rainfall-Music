@@ -26,6 +26,11 @@ import {
   type Result,
   type Snapshot,
 } from "../../packages/core/contracts.js";
+import {
+  downloadPlaylistAttachment,
+  isAudioAttachmentName,
+  playlistAttachmentFormat,
+} from "./attachments.js";
 import { memberActor, type BotConfig, type Control } from "./control.js";
 import { language, t, publicError } from "./locale.js";
 import { editFields, panelId, parsePanelId } from "./panel.js";
@@ -43,31 +48,54 @@ type Selection = {
   choices: string[];
 };
 
-function slashArgs(i: ChatInputCommandInteraction<"cached">) {
+async function slashArgs(i: ChatInputCommandInteraction<"cached">) {
   const sub = i.options.getSubcommand(false);
   const data = sub ? (i.options.data[0]?.options ?? []) : i.options.data;
+  const command = i.commandName + (sub ? " " + sub : "");
   const args: Args = {};
   for (const o of data) {
     if (o.name === "attachment") {
       const file = i.options.getAttachment(o.name, true);
-      if (
-        file.size > 24 * 1024 * 1024 ||
-        !/\.(mp3|wav|flac|ogg|aac|m4a)$/i.test(file.name)
-      ) {
-        throw new PublicError(
-          "Attach an MP3, WAV, FLAC, OGG, AAC or M4A file up to 24 MiB.",
-        );
-      }
       if (data.some((x) => x.name === "query"))
         throw new PublicError("Choose one track query or one attachment.");
-      args.query = file.url;
+      if (playlistAttachmentFormat(file.name)) {
+        const downloaded = await downloadPlaylistAttachment(file);
+        args.urls = downloaded.content;
+        args.format = downloaded.format;
+      } else {
+        if (file.size > 24 * 1024 * 1024 || !isAudioAttachmentName(file.name)) {
+          throw new PublicError(
+            "Attach an MP3, WAV, FLAC, OGG, AAC or M4A file (up to 24 MiB) or a .csv/.txt playlist file (up to 256 KiB).",
+          );
+        }
+        args.query = file.url;
+      }
+    } else if (o.name === "file") {
+      const file = i.options.getAttachment(o.name, true);
+      if (data.some((x) => x.name === "urls"))
+        throw new PublicError(
+          "Choose either pasted tracks or one uploaded file.",
+        );
+      const downloaded = await downloadPlaylistAttachment(file);
+      args.urls = downloaded.content;
+      args.format = downloaded.format;
     } else if (o.value !== undefined) args[o.name] = o.value;
   }
-  const command = i.commandName + (sub ? " " + sub : "");
+  if (command === "play" && args.urls !== undefined) {
+    return { command: "queue import", args };
+  }
   if (command === "play" && args.query === undefined)
     throw new PublicError(
-      "Provide a track query, URL, or attach an audio file.",
+      "Provide a track query, URL, or attach an audio or .csv/.txt file.",
     );
+  if (
+    (command === "queue import" || command === "playlist import") &&
+    args.urls === undefined
+  ) {
+    throw new PublicError(
+      "Paste tracks or attach a .csv or .txt playlist file.",
+    );
+  }
   if (
     command === "equalizer" &&
     args.preset === undefined &&
@@ -96,6 +124,8 @@ function panelCommand(
   switch (action) {
     case "add":
       return { command: "play", args: values };
+    case "import":
+      return { command: "queue import", args: values };
     case "voldown":
     case "volup":
       return {
@@ -361,6 +391,53 @@ export function createInteractions(
       }
     }
     if (
+      command === "spotify connect" &&
+      result.data &&
+      typeof result.data === "object" &&
+      "authorizeUrl" in result.data &&
+      typeof (result.data as { authorizeUrl?: unknown }).authorizeUrl ===
+        "string"
+    ) {
+      const url = (result.data as { authorizeUrl: string }).authorizeUrl;
+      payload.components = [
+        new ActionRowBuilder<ButtonBuilder>().addComponents(
+          new ButtonBuilder()
+            .setStyle(ButtonStyle.Link)
+            .setLabel("Open Spotify Sign-In")
+            .setURL(url),
+          new ButtonBuilder()
+            .setStyle(ButtonStyle.Success)
+            .setLabel("Complete Spotify Sign-In")
+            .setCustomId("spmodal:" + i.user.id),
+        ),
+      ];
+    }
+    if (command === "spotify status") {
+      const connected = Boolean(
+        result.data &&
+        typeof result.data === "object" &&
+        "connected" in result.data &&
+        (result.data as { connected?: unknown }).connected,
+      );
+      const buttons = [
+        new ButtonBuilder()
+          .setStyle(ButtonStyle.Primary)
+          .setLabel(connected ? "Reconnect Spotify" : "Connect Spotify")
+          .setCustomId("spaction:connect:" + i.user.id),
+      ];
+      if (connected) {
+        buttons.push(
+          new ButtonBuilder()
+            .setStyle(ButtonStyle.Danger)
+            .setLabel("Disconnect Spotify")
+            .setCustomId("spaction:disconnect:" + i.user.id),
+        );
+      }
+      payload.components = [
+        new ActionRowBuilder<ButtonBuilder>().addComponents(buttons),
+      ];
+    }
+    if (
       [
         "play",
         "playnext",
@@ -407,6 +484,33 @@ export function createInteractions(
       i.isStringSelectMenu() && parsed?.action === "tools"
         ? i.values[0]
         : parsed?.action;
+    if (i.isButton() && /^spmodal:(\d{16,22})$/.test(i.customId)) {
+      const targetUser = i.customId.split(":")[1];
+      if (targetUser !== i.user.id) {
+        throw new PublicError(
+          "Only the member who started Spotify sign-in can complete it.",
+        );
+      }
+      const modal = new ModalBuilder()
+        .setCustomId("spcomplete:" + i.user.id)
+        .setTitle("Complete Spotify Sign-In");
+      modal.addLabelComponents(
+        new LabelBuilder()
+          .setLabel("Paste the callback URL or code & state")
+          .setTextInputComponent(
+            new TextInputBuilder()
+              .setCustomId("redirect")
+              .setPlaceholder(
+                "http://127.0.0.1:8888/auth/spotify/callback?code=...&state=...",
+              )
+              .setStyle(TextInputStyle.Paragraph)
+              .setRequired(true)
+              .setMaxLength(2048),
+          ),
+      );
+      await i.showModal(modal);
+      return;
+    }
     if (
       (i.isButton() || i.isStringSelectMenu()) &&
       selected &&
@@ -417,17 +521,23 @@ export function createInteractions(
       const modal = new ModalBuilder()
         .setCustomId(panelId(parsed.revision, selected) + ":" + i.message.id)
         .setTitle(form.title);
-      for (const [key, label, max] of form.fields) {
+      for (const [key, label, max, style] of form.fields) {
+        const input = new TextInputBuilder()
+          .setCustomId(key)
+          .setStyle(
+            style === "paragraph"
+              ? TextInputStyle.Paragraph
+              : TextInputStyle.Short,
+          )
+          .setRequired(true)
+          .setMaxLength(max);
+        if (selected === "import" && key === "urls") {
+          input.setPlaceholder(
+            "Track Name, Artist OR one song/URL per line (use /queue import file: for large .csv files)",
+          );
+        }
         modal.addLabelComponents(
-          new LabelBuilder()
-            .setLabel(label)
-            .setTextInputComponent(
-              new TextInputBuilder()
-                .setCustomId(key)
-                .setStyle(TextInputStyle.Short)
-                .setRequired(true)
-                .setMaxLength(max),
-            ),
+          new LabelBuilder().setLabel(label).setTextInputComponent(input),
         );
       }
       await i.showModal(modal);
@@ -437,8 +547,32 @@ export function createInteractions(
     const a = memberActor(i.member);
     let command: string;
     let args: Args = {};
-    if (i.isChatInputCommand()) ({ command, args } = slashArgs(i));
-    else if (i.isStringSelectMenu() && i.customId.startsWith("pick:")) {
+    if (i.isChatInputCommand()) ({ command, args } = await slashArgs(i));
+    else if (
+      i.isButton() &&
+      /^spaction:(connect|disconnect):(\d{16,22})$/.test(i.customId)
+    ) {
+      const [, spOp, targetUser] = i.customId.split(":");
+      if (targetUser !== i.user.id) {
+        throw new PublicError(
+          "You can only manage your own Spotify connection.",
+        );
+      }
+      command =
+        spOp === "disconnect" ? "spotify disconnect" : "spotify connect";
+    } else if (
+      i.isModalSubmit() &&
+      /^spcomplete:(\d{16,22})$/.test(i.customId)
+    ) {
+      const targetUser = i.customId.split(":")[1];
+      if (targetUser !== i.user.id) {
+        throw new PublicError(
+          "Only the member who started Spotify sign-in can complete it.",
+        );
+      }
+      command = "spotify complete";
+      args = { redirect: i.fields.getTextInputValue("redirect") };
+    } else if (i.isStringSelectMenu() && i.customId.startsWith("pick:")) {
       const key = i.customId.slice(5);
       const cached = selections.get(key);
       const choice = cached?.choices[Number(i.values[0])];
@@ -548,19 +682,24 @@ export function createInteractions(
         });
         return;
       }
-      if (i.isModalSubmit()) {
-        for (const [key] of editFields[selected]?.fields ?? []) {
-          const raw = i.fields.getTextInputValue(key);
-          if (key !== "query" && !/^\d{1,6}$/.test(raw))
-            throw new PublicError("Enter a whole number.");
-          args[key] = key === "query" ? raw : Number(raw);
-        }
-      } else if (selected === "filterapply" && i.isStringSelectMenu())
-        args.preset = i.values.join(",");
-      else if (selected === "eqapply" && i.isStringSelectMenu())
-        args.preset = i.values[0]!;
-      ({ command, args } = panelCommand(selected, snap, args));
-      args.expectedRevision = parsed.revision;
+      if (selected === "spotify") {
+        command = "spotify status";
+      } else {
+        if (i.isModalSubmit()) {
+          for (const [key] of editFields[selected]?.fields ?? []) {
+            const raw = i.fields.getTextInputValue(key);
+            const textField = key === "query" || key === "urls";
+            if (!textField && !/^\d{1,6}$/.test(raw))
+              throw new PublicError("Enter a whole number.");
+            args[key] = textField ? raw : Number(raw);
+          }
+        } else if (selected === "filterapply" && i.isStringSelectMenu())
+          args.preset = i.values.join(",");
+        else if (selected === "eqapply" && i.isStringSelectMenu())
+          args.preset = i.values[0]!;
+        ({ command, args } = panelCommand(selected, snap, args));
+        args.expectedRevision = parsed.revision;
+      }
     }
     const result = await control.run(i.guildId, a, command, args, i.id);
     if (

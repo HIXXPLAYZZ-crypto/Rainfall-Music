@@ -92,6 +92,7 @@ export function authorize(
       "search",
     ].includes(command) ||
     command.startsWith("privacy ") ||
+    command.startsWith("spotify ") ||
     command === "queue save" ||
     (command.startsWith("playlist ") && command !== "playlist play")
   ) {

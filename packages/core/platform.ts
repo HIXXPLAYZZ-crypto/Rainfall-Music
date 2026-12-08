@@ -1,10 +1,20 @@
-import { randomUUID } from "node:crypto";
+import {
+  createHash,
+  randomBytes,
+  randomUUID,
+  timingSafeEqual,
+} from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
   transition,
   position,
   queueDuration,
   SpotifyApiError,
+  SpotifyClient,
+  isShortSpotifyUrl,
+  parseSpotifyTarget,
+  sealSpotifyToken,
+  openSpotifyToken,
   type Action,
   type ImportProgress,
   type PlayerState,
@@ -14,6 +24,10 @@ import {
 import { EQ_PRESETS, FILTER_NAMES } from "../engine/filters.js";
 import { actions } from "./actions.js";
 import { authorize } from "./access.js";
+import {
+  parsePlaylistImport,
+  type PlaylistImportItem,
+} from "./playlist-import.js";
 import {
   PublicError,
   type Actor,
@@ -52,15 +66,27 @@ export interface AudioNodeStatus {
 }
 
 export interface Audio {
+  readonly spotify?: SpotifyClient;
   drain?(name: string, enabled: boolean): Promise<void>;
   setTransientVolume?(guildId: string, volume: number): Promise<void>;
   search(
     query: string,
     requester: string,
     sources?: string[],
+    spotifyUserToken?: string,
   ): Promise<Track[]>;
   searchProgressive?(
     query: string,
+    requester: string,
+    opts?: {
+      sources?: string[];
+      maxPlaylist?: number;
+      signal?: AbortSignal;
+      spotifyUserToken?: string;
+    },
+  ): Promise<ProgressiveSearchResult>;
+  resolveImportProgressive?(
+    items: PlaylistImportItem[],
     requester: string,
     opts?: {
       sources?: string[];
@@ -82,6 +108,7 @@ export interface Hooks {
   owns(guild: string): boolean;
   log(scope: string, error: unknown): void;
   shutdown(): void;
+  spotifySecret?: string;
   lyrics: { directory?: string; endpoint?: string; token?: string };
   actor?(guild: string, user: string): Promise<Actor>;
   audit?(
@@ -170,6 +197,7 @@ export class MusicPlatform implements Platform {
     string,
     { controller: AbortController; progress: ImportProgress }
   >();
+  private readonly spotifyRefreshes = new Map<string, Promise<string>>();
   private readonly retryTimer: ReturnType<typeof setInterval>;
   private closed = false;
 
@@ -634,8 +662,13 @@ export class MusicPlatform implements Platform {
     });
   }
 
-  private async lookup(query: string, actor: string, s: Settings) {
-    const cacheable = !URL.canParse(query);
+  private async lookup(
+    query: string,
+    actor: string,
+    s: Settings,
+    spotifyUserToken?: string,
+  ) {
+    const cacheable = !URL.canParse(query) && !spotifyUserToken;
     const cacheTerm = cacheable ? query.toLowerCase() : query;
     const key = this.cache.searchKey(cacheTerm, s.searchSources);
     let tracks: Track[];
@@ -648,7 +681,12 @@ export class MusicPlatform implements Platform {
     } else {
       if (cacheable) this.hooks.cacheHit?.("redis", false);
       const start = performance.now();
-      tracks = await this.audio.search(query, actor, s.searchSources);
+      tracks = await this.audio.search(
+        query,
+        actor,
+        s.searchSources,
+        spotifyUserToken,
+      );
       this.hooks.metric?.("search", (performance.now() - start) / 1000);
       if (cacheable && tracks.length) {
         await this.cache
@@ -669,6 +707,394 @@ export class MusicPlatform implements Platform {
       .map((t) => ({ ...t, requestedBy: actor, id: randomUUID() }));
   }
 
+  private spotifySecret(): string {
+    return this.hooks.spotifySecret ?? "rainfall-spotify-dev-secret-change-me";
+  }
+
+  private safeEqualStr(a: string, b: string): boolean {
+    const ab = Buffer.from(a, "utf8");
+    const bb = Buffer.from(b, "utf8");
+    return ab.length === bb.length && timingSafeEqual(ab, bb);
+  }
+
+  private async refreshSpotifyAccount(
+    userId: string,
+    encryptedRefresh: string,
+  ): Promise<string> {
+    const existing = this.spotifyRefreshes.get(userId);
+    if (existing) return existing;
+    const p = (async () => {
+      const spotify = this.audio.spotify;
+      if (!spotify) {
+        throw new SpotifyApiError(
+          400,
+          "config",
+          "Spotify OAuth is not configured on this server.",
+        );
+      }
+      if (!encryptedRefresh) {
+        await this.store.db.spotifyAccount
+          .deleteMany({ where: { userId } })
+          .catch(() => {});
+        throw new SpotifyApiError(
+          401,
+          "token_invalid",
+          "Your Spotify session expired. Run /spotify connect to re-link your account.",
+        );
+      }
+      const secret = this.spotifySecret();
+      let refreshToken: string;
+      try {
+        refreshToken = openSpotifyToken(secret, encryptedRefresh);
+      } catch {
+        await this.store.db.spotifyAccount
+          .deleteMany({ where: { userId } })
+          .catch(() => {});
+        throw new SpotifyApiError(
+          401,
+          "token_invalid",
+          "Stored Spotify session could not be read. Run /spotify connect to re-link your account.",
+        );
+      }
+      if (!refreshToken) {
+        await this.store.db.spotifyAccount
+          .deleteMany({ where: { userId } })
+          .catch(() => {});
+        throw new SpotifyApiError(
+          401,
+          "token_invalid",
+          "Your Spotify session expired. Run /spotify connect to re-link your account.",
+        );
+      }
+      try {
+        const refreshed = await spotify.refreshUserToken(refreshToken);
+        await this.store.db.spotifyAccount.updateMany({
+          where: { userId },
+          data: {
+            encryptedAccess: sealSpotifyToken(secret, refreshed.accessToken),
+            encryptedRefresh: sealSpotifyToken(
+              secret,
+              refreshed.refreshToken ?? refreshToken,
+            ),
+            expiresAt: new Date(refreshed.expiresAt),
+            ...(refreshed.scope ? { scope: refreshed.scope } : {}),
+          },
+        });
+        return refreshed.accessToken;
+      } catch (err) {
+        if (err instanceof SpotifyApiError && err.kind === "token_invalid") {
+          await this.store.db.spotifyAccount
+            .deleteMany({ where: { userId } })
+            .catch(() => {});
+        }
+        throw err;
+      }
+    })().finally(() => {
+      if (this.spotifyRefreshes.get(userId) === p) {
+        this.spotifyRefreshes.delete(userId);
+      }
+    });
+    this.spotifyRefreshes.set(userId, p);
+    return p;
+  }
+
+  private async spotifyUserToken(
+    userId: string,
+    forceRefresh = false,
+  ): Promise<string | undefined> {
+    const account = await this.store.db.spotifyAccount.findUnique({
+      where: { userId },
+    });
+    if (!account) return undefined;
+    if (!forceRefresh && account.expiresAt.getTime() > Date.now() + 30_000) {
+      try {
+        return openSpotifyToken(this.spotifySecret(), account.encryptedAccess);
+      } catch {
+        // Fall through to refresh attempt using stored refresh token.
+      }
+    }
+    return this.refreshSpotifyAccount(userId, account.encryptedRefresh);
+  }
+
+  private async startSpotifyConnect(userId: string): Promise<Result> {
+    const spotify = this.audio.spotify;
+    if (!spotify?.oauthConfigured) {
+      throw new PublicError(
+        "Spotify user sign-in is not configured on this server.",
+      );
+    }
+    const existing = await this.store.db.spotifyAccount.findUnique({
+      where: { userId },
+      select: { userId: true },
+    });
+    const state = randomBytes(24).toString("base64url");
+    const verifier = randomBytes(32).toString("base64url");
+    const challenge = createHash("sha256").update(verifier).digest("base64url");
+    const secret = this.spotifySecret();
+    await this.cache.put(
+      "spflow:" + state,
+      JSON.stringify({
+        userId,
+        state,
+        verifier: sealSpotifyToken(secret, verifier),
+      }),
+      600,
+    );
+    const url = spotify.authorizeUrl(
+      state,
+      challenge,
+      "playlist-read-private playlist-read-collaborative user-read-private",
+      Boolean(existing),
+    );
+    return {
+      message:
+        "1. Open the Spotify authorization link below and approve playlist read access.\n" +
+        "2. After approving, if your browser lands on the callback page, return here — or copy the final address bar URL (or `code` + `state`) and click **Complete Spotify Sign-In**.\n" +
+        "Expires in 10 minutes. Tokens are encrypted and stored only for your Discord account.",
+      data: {
+        authorizeUrl: url,
+        state,
+      },
+    };
+  }
+
+  async completeSpotifyOAuth(params: {
+    code: string;
+    state: string;
+    expectedUserId?: string;
+  }): Promise<Result> {
+    const spotify = this.audio.spotify;
+    if (!spotify?.oauthConfigured) {
+      throw new PublicError("Spotify OAuth is not configured on this server.");
+    }
+    if (!/^[A-Za-z0-9_-]{16,128}$/.test(params.state) || !params.code.trim()) {
+      throw new PublicError(
+        "Invalid Spotify OAuth callback parameters. Run /spotify connect again.",
+      );
+    }
+    const raw = await this.cache.take("spflow:" + params.state);
+    if (!raw) {
+      throw new PublicError(
+        "This Spotify sign-in link expired or has already been used. Run /spotify connect again.",
+      );
+    }
+    let stored: { userId: string; state: string; verifier: string };
+    try {
+      stored = JSON.parse(raw) as {
+        userId: string;
+        state: string;
+        verifier: string;
+      };
+    } catch {
+      throw new PublicError("Invalid Spotify authorization session.");
+    }
+    if (!this.safeEqualStr(stored.state, params.state)) {
+      throw new PublicError("Spotify OAuth state mismatch.");
+    }
+    if (
+      params.expectedUserId &&
+      !this.safeEqualStr(stored.userId, params.expectedUserId)
+    ) {
+      throw new PublicError(
+        "This Spotify authorization belongs to a different Discord account. Run /spotify connect yourself.",
+      );
+    }
+    const secret = this.spotifySecret();
+    const verifier = openSpotifyToken(secret, stored.verifier);
+    const tokens = await spotify
+      .exchangeCode(params.code.trim(), verifier)
+      .catch((err) => {
+        if (err instanceof SpotifyApiError) throw new PublicError(err.message);
+        throw err;
+      });
+    const profile = await spotify
+      .fetchProfile(tokens.accessToken)
+      .catch(() => undefined);
+    const prior = await this.store.db.spotifyAccount.findUnique({
+      where: { userId: stored.userId },
+      select: { encryptedRefresh: true },
+    });
+    const encryptedRefresh = tokens.refreshToken
+      ? sealSpotifyToken(secret, tokens.refreshToken)
+      : (prior?.encryptedRefresh ?? "");
+    const scope =
+      tokens.scope ??
+      "playlist-read-private playlist-read-collaborative user-read-private";
+    await this.store.db.user.upsert({
+      where: { id: stored.userId },
+      create: { id: stored.userId },
+      update: {},
+    });
+    await this.store.db.spotifyAccount.upsert({
+      where: { userId: stored.userId },
+      create: {
+        userId: stored.userId,
+        encryptedAccess: sealSpotifyToken(secret, tokens.accessToken),
+        encryptedRefresh,
+        expiresAt: new Date(tokens.expiresAt),
+        scope,
+        displayName: profile?.displayName ?? null,
+        product: profile?.product ?? null,
+      },
+      update: {
+        encryptedAccess: sealSpotifyToken(secret, tokens.accessToken),
+        encryptedRefresh,
+        expiresAt: new Date(tokens.expiresAt),
+        scope,
+        displayName: profile?.displayName ?? null,
+        product: profile?.product ?? null,
+      },
+    });
+    const label = profile?.displayName ?? "Spotify account";
+    return {
+      message: `Connected Spotify (${label}). You can now play playlists you own or collaborate on with \`/play\`, or import CSV/TXT files anytime.`,
+      data: {
+        connected: true,
+        displayName: profile?.displayName ?? null,
+        product: profile?.product ?? null,
+      },
+    };
+  }
+
+  private async completeSpotifyInput(
+    userId: string,
+    rawInput: string,
+  ): Promise<Result> {
+    const trimmed = rawInput.trim();
+    let code = "";
+    let state = "";
+    if (/^https?:\/\//i.test(trimmed)) {
+      let parsed: URL;
+      try {
+        parsed = new URL(trimmed);
+      } catch {
+        throw new PublicError(
+          "Paste the full redirect URL from your browser address bar.",
+        );
+      }
+      const err = parsed.searchParams.get("error");
+      if (err) {
+        throw new PublicError(
+          err === "access_denied"
+            ? "Spotify authorization was cancelled."
+            : "Spotify authorization failed.",
+        );
+      }
+      code = parsed.searchParams.get("code") ?? "";
+      state = parsed.searchParams.get("state") ?? "";
+    } else {
+      const qs = new URLSearchParams(trimmed.replace(/^\?/, ""));
+      code = qs.get("code") ?? "";
+      state = qs.get("state") ?? "";
+    }
+    return this.completeSpotifyOAuth({ code, state, expectedUserId: userId });
+  }
+
+  private async spotifyStatus(userId: string): Promise<Result> {
+    const spotify = this.audio.spotify;
+    const account = await this.store.db.spotifyAccount.findUnique({
+      where: { userId },
+      select: {
+        userId: true,
+        expiresAt: true,
+        scope: true,
+        displayName: true,
+        product: true,
+        updatedAt: true,
+      },
+    });
+    if (!account) {
+      return {
+        message:
+          "Spotify account · Not connected\n" +
+          (spotify?.oauthConfigured
+            ? "Run `/spotify connect` to link your own Spotify account for personal & collaborative playlists.\n"
+            : "Spotify OAuth is not configured on this server yet.\n") +
+          "Single Spotify tracks, albums, artists, and CSV/TXT playlist imports work without linking.",
+        data: { connected: false },
+      };
+    }
+    const active = account.expiresAt.getTime() > Date.now() + 30_000;
+    return {
+      message:
+        `Spotify account · Connected (${account.displayName || "Linked user"})\n` +
+        `Token status · ${active ? "Active (auto-refresh enabled)" : "Ready to auto-refresh on next playlist request"}\n` +
+        `Scopes · ${account.scope}\n` +
+        "Supported playlists · Owned & collaborative playlists accessible to your Spotify account\n" +
+        "Note · Third-party public or editorial playlists can still return 403 under Spotify Development Mode API policy (use CSV/TXT import if blocked).",
+      data: {
+        connected: true,
+        displayName: account.displayName,
+        expiresAt: account.expiresAt.toISOString(),
+        scope: account.scope,
+      },
+    };
+  }
+
+  private async spotifyDisconnect(userId: string): Promise<Result> {
+    const res = await this.store.db.spotifyAccount.deleteMany({
+      where: { userId },
+    });
+    return {
+      message: res.count
+        ? "Disconnected your Spotify account and deleted encrypted tokens."
+        : "No Spotify account was connected to your Discord profile.",
+      data: { disconnected: res.count > 0 },
+    };
+  }
+
+  private async executeSpotify(
+    cmd: string,
+    a: Args,
+    userId: string,
+  ): Promise<Result> {
+    if (cmd === "spotify connect") return this.startSpotifyConnect(userId);
+    if (cmd === "spotify complete") {
+      return this.completeSpotifyInput(userId, str(a, "redirect", 4096));
+    }
+    if (cmd === "spotify status") return this.spotifyStatus(userId);
+    if (cmd === "spotify disconnect") return this.spotifyDisconnect(userId);
+    throw new PublicError("Unknown Spotify command.");
+  }
+
+  private async runWithSpotifyToken<T>(
+    userId: string,
+    fn: (token: string | undefined) => Promise<T>,
+  ): Promise<T> {
+    const token = await this.spotifyUserToken(userId, false);
+    try {
+      return await fn(token);
+    } catch (err) {
+      if (
+        err instanceof SpotifyApiError &&
+        err.kind === "token_invalid" &&
+        token
+      ) {
+        const refreshed = await this.spotifyUserToken(userId, true);
+        if (refreshed) return await fn(refreshed);
+      }
+      throw err;
+    }
+  }
+
+  private async resolveImportEntry(
+    item: PlaylistImportItem,
+    user: string,
+    s: Settings,
+  ): Promise<Track[]> {
+    const query =
+      item.query ??
+      [item.credit?.artist, item.credit?.title].filter(Boolean).join(" ");
+    if (!query) return [];
+    const found = await this.lookup(query, user, s);
+    if (!found.length) return [];
+    return item.credit
+      ? [found[0]!]
+      : URL.canParse(query) || /^spotify:/i.test(query)
+        ? found
+        : found.slice(0, 1);
+  }
+
   private async resolve(
     cmd: string,
     a: Args,
@@ -679,33 +1105,56 @@ export class MusicPlatform implements Platform {
     progressive?: ProgressiveSearchResult;
   }> {
     if (cmd === "playlist import" || cmd === "queue import") {
-      let lines = str(a, "urls", 32000)
-        .split(/\r?\n/)
-        .map((x) => x.trim())
-        .filter(Boolean);
-      if (lines[0]?.startsWith("[")) {
-        try {
-          const entries = JSON.parse(lines.join("\n")) as unknown[];
-          if (!Array.isArray(entries)) throw Error();
-          lines = entries.map((v) => {
-            if (typeof v === "string") return v;
-            const f = v as { url?: string; title?: string; artist?: string };
-            return f.url ?? [f.artist, f.title].filter(Boolean).join(" ");
-          });
-        } catch {
-          throw new PublicError("Invalid playlist export.");
+      const formatHint =
+        a.format === "csv" || a.format === "txt" || a.format === "json"
+          ? a.format
+          : "auto";
+      const parsed = parsePlaylistImport(str(a, "urls", 262_144), {
+        maxEntries:
+          cmd === "queue import"
+            ? Math.min(200, s.maxQueue)
+            : Math.min(100, s.maxPlaylist),
+        formatHint,
+      });
+      if (
+        cmd === "queue import" &&
+        this.audio.resolveImportProgressive &&
+        parsed.items.length > 3
+      ) {
+        const progressive = await this.audio.resolveImportProgressive(
+          parsed.items,
+          user,
+          { sources: s.searchSources, maxPlaylist: s.maxQueue },
+        );
+        const initial = progressive.initial.filter(
+          (t) => s.allowExplicit || t.explicit === false,
+        );
+        if (!initial.length) {
+          throw new PublicError("No eligible tracks matched from this import.");
+        }
+        return {
+          tracks: initial,
+          progressive: progressive.continueLoading ? progressive : undefined,
+        };
+      }
+      if (parsed.items.length > 50 && cmd === "queue import") {
+        throw new PublicError("Import up to 50 requests at once.");
+      }
+      const out: Track[] = [];
+      for (const item of parsed.items) {
+        const resolved = await this.resolveImportEntry(item, user, s);
+        if (!resolved.length && parsed.items.length <= 2) {
+          throw new PublicError("An import item could not be resolved.");
+        }
+        out.push(...resolved);
+        if (out.length > Math.min(s.maxQueue, s.maxPlaylist)) {
+          throw new PublicError("Import exceeds server limits.");
         }
       }
-      if (lines.length > 50)
-        throw new PublicError("Import up to 50 requests at once.");
-      const out: Track[] = [];
-      for (const line of lines) {
-        const t = await this.lookup(line, user, s);
-        if (!t[0])
-          throw new PublicError("An import item could not be resolved.");
-        out.push(...(URL.canParse(line) ? t : t.slice(0, 1)));
-        if (out.length > Math.min(s.maxQueue, s.maxPlaylist))
-          throw new PublicError("Import exceeds server limits.");
+      if (!out.length) {
+        throw new PublicError(
+          "No playable tracks could be matched from this import.",
+        );
       }
       return { tracks: out };
     }
@@ -721,15 +1170,26 @@ export class MusicPlatform implements Platform {
     )
       return { tracks: [] };
     const query = str(a, "query", 2048);
+    const trimmed = query.trim();
+    const isSpotifyQuery =
+      Boolean(parseSpotifyTarget(trimmed)) || isShortSpotifyUrl(trimmed);
     if (
       ["play", "queue add", "radio"].includes(cmd) &&
       this.audio.searchProgressive &&
-      (URL.canParse(query) || /^spotify:/i.test(query.trim()))
+      (URL.canParse(query) || /^spotify:/i.test(trimmed))
     ) {
-      const progressive = await this.audio.searchProgressive(query, user, {
-        sources: s.searchSources,
-        maxPlaylist: s.maxPlaylist,
-      });
+      const progressive = isSpotifyQuery
+        ? await this.runWithSpotifyToken(user, (spotifyUserToken) =>
+            this.audio.searchProgressive!(query, user, {
+              sources: s.searchSources,
+              maxPlaylist: s.maxPlaylist,
+              spotifyUserToken,
+            }),
+          )
+        : await this.audio.searchProgressive(query, user, {
+            sources: s.searchSources,
+            maxPlaylist: s.maxPlaylist,
+          });
       const initial = progressive.initial.filter(
         (t) => s.allowExplicit || t.explicit === false,
       );
@@ -738,12 +1198,14 @@ export class MusicPlatform implements Platform {
         progressive: progressive.continueLoading ? progressive : undefined,
       };
     }
-    const tracks = await this.lookup(query, user, s);
+    const tracks = isSpotifyQuery
+      ? await this.runWithSpotifyToken(user, (spotifyUserToken) =>
+          this.lookup(query, user, s, spotifyUserToken),
+        )
+      : await this.lookup(query, user, s);
     return {
       tracks:
-        cmd === "search" ||
-        URL.canParse(query) ||
-        /^spotify:/i.test(query.trim())
+        cmd === "search" || URL.canParse(query) || /^spotify:/i.test(trimmed)
           ? tracks
           : tracks.slice(0, 1),
     };
@@ -1059,6 +1521,8 @@ export class MusicPlatform implements Platform {
         "history",
         "profile",
         "privacy view",
+        "spotify status",
+        "spotify complete",
       ].includes(cmd);
       if (!reading)
         await this.cache.cooldown(
@@ -1066,6 +1530,11 @@ export class MusicPlatform implements Platform {
           id,
           snap.settings.cooldownSeconds * 1000,
         );
+      if (cmd.startsWith("spotify ")) {
+        const res = await this.executeSpotify(cmd, a, actor.id);
+        ok = true;
+        return res;
+      }
       if (cmd === "lyrics") {
         const t = snap.state.current;
         const hasArtist = a.artist !== undefined;

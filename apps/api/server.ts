@@ -132,6 +132,178 @@ export class RequestBudget {
   }
 }
 
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function renderSpotifyPage(
+  res: ServerResponse,
+  status: number,
+  title: string,
+  detail: string,
+  ok: boolean,
+) {
+  const accent = ok ? "#1DB954" : "#E53935";
+  const body = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${escapeHtml(title)} - Rainfall Music</title>
+<style>
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0e1116;color:#f3f4f6;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+main{max-width:460px;margin:24px;padding:28px;border-radius:14px;background:#161b22;border:1px solid #30363d;box-shadow:0 12px 32px rgba(0,0,0,.4)}
+h1{margin:0 0 12px;font-size:20px;color:${accent}}
+p{margin:0;line-height:1.5;color:#c9d1d9}
+</style>
+</head>
+<body>
+<main>
+<h1>${escapeHtml(title)}</h1>
+<p>${escapeHtml(detail)}</p>
+</main>
+</body>
+</html>`;
+  res.writeHead(status, {
+    "Content-Type": "text/html; charset=utf-8",
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy":
+      "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  });
+  res.end(body);
+}
+
+async function handleSpotifyCallback(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  budget: RequestBudget,
+  completeSpotifyOAuth: (params: {
+    code: string;
+    state: string;
+  }) => Promise<{ message: string }>,
+  log?: (event: string, requestId: string) => void,
+  requestId = "spcb",
+) {
+  budget.check("spcb:" + req.socket.remoteAddress, 30);
+  const oauthErr = url.searchParams.get("error");
+  if (oauthErr) {
+    renderSpotifyPage(
+      res,
+      400,
+      "Spotify Authorization Cancelled",
+      oauthErr === "access_denied"
+        ? "Authorization was cancelled. You can close this window and return to Discord."
+        : "Spotify denied authorization. Run /spotify connect in Discord to retry.",
+      false,
+    );
+    return;
+  }
+  const code = url.searchParams.get("code") ?? "";
+  const state = url.searchParams.get("state") ?? "";
+  if (!code || !state) {
+    renderSpotifyPage(
+      res,
+      400,
+      "Missing OAuth Parameters",
+      "The Spotify callback URL is incomplete. Run /spotify connect in Discord to start again.",
+      false,
+    );
+    return;
+  }
+  try {
+    const result = await completeSpotifyOAuth({ code, state });
+    renderSpotifyPage(
+      res,
+      200,
+      "Spotify Connected",
+      result.message + " You may now close this tab and return to Discord.",
+      true,
+    );
+  } catch (err) {
+    const isPublic =
+      err instanceof Error && err.constructor?.name === "PublicError";
+    if (!isPublic) log?.("spotify.oauth.callback_failed", requestId);
+    renderSpotifyPage(
+      res,
+      400,
+      "Spotify Connection Failed",
+      isPublic
+        ? err.message
+        : "Unable to complete Spotify sign-in. Run /spotify connect in Discord to retry.",
+      false,
+    );
+  }
+}
+
+export function createSpotifyCallbackServer(opts: {
+  origin: string;
+  path?: string;
+  completeSpotifyOAuth: (params: {
+    code: string;
+    state: string;
+  }) => Promise<{ message: string }>;
+  log?: (event: string, requestId: string) => void;
+}) {
+  const budget = new RequestBudget();
+  const callbackPath = opts.path ?? "/auth/spotify/callback";
+  return createServer(
+    { requestTimeout: 15_000, headersTimeout: 10_000, maxHeaderSize: 12_288 },
+    (req, res) => {
+      const id = randomUUID();
+      res.setHeader("X-Request-Id", id);
+      const url = new URL(req.url ?? "/", opts.origin);
+      if (req.method === "GET" && url.pathname === callbackPath) {
+        void handleSpotifyCallback(
+          req,
+          res,
+          url,
+          budget,
+          opts.completeSpotifyOAuth,
+          opts.log,
+          id,
+        ).catch((err) => {
+          if (err instanceof WebError && err.status === 429) {
+            renderSpotifyPage(
+              res,
+              429,
+              "Too Many Requests",
+              "Too many Spotify callback attempts. Wait a minute and retry.",
+              false,
+            );
+            return;
+          }
+          if (!res.headersSent) {
+            renderSpotifyPage(
+              res,
+              500,
+              "Callback Error",
+              "Unable to process Spotify authorization callback.",
+              false,
+            );
+          }
+        });
+        return;
+      }
+      renderSpotifyPage(
+        res,
+        404,
+        "Not Found",
+        "This endpoint only accepts the Spotify OAuth callback.",
+        false,
+      );
+    },
+  );
+}
+
 export function createDashboard(
   options: DashboardOptions,
   port: DashboardPort,
@@ -331,6 +503,21 @@ export function createDashboard(
     }
     if (req.method === "GET" && path === "/auth/callback")
       return completeOAuth(req, res, url);
+    if (
+      req.method === "GET" &&
+      path === "/auth/spotify/callback" &&
+      options.spotifyCallback
+    ) {
+      return handleSpotifyCallback(
+        req,
+        res,
+        url,
+        budget,
+        options.spotifyCallback,
+        options.log,
+        requestId,
+      );
+    }
     if (!path.startsWith("/api/")) throw new WebError(404, "Page not found.");
     const { key, user } = await session(req);
     budget.check("user:" + user.id, 180);

@@ -132,6 +132,9 @@ export class Transient {
   async key(key: string) {
     return this.client.get("sonata:" + key);
   }
+  async take(key: string) {
+    return this.client.getDel("sonata:" + key);
+  }
   async put(key: string, value: string, ttl: number) {
     await this.client.set("sonata:" + key, value, { EX: ttl });
   }

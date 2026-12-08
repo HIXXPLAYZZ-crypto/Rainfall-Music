@@ -28,6 +28,27 @@ const optionalText = () =>
     (v) => (typeof v === "string" && v.trim() ? v.trim() : undefined),
     z.string().min(1).max(256).optional(),
   );
+export function isSpotifyLoopbackUri(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== "http:") return false;
+    return u.hostname === "127.0.0.1" || u.hostname === "[::1]";
+  } catch {
+    return false;
+  }
+}
+export function spotifyTokenSecret(env: {
+  TOKEN_ENCRYPTION_KEY?: string;
+  SESSION_SECRET?: string;
+  SPOTIFY_CLIENT_SECRET?: string;
+  DISCORD_TOKEN: string;
+}): string {
+  return (
+    env.TOKEN_ENCRYPTION_KEY ??
+    env.SESSION_SECRET ??
+    `${env.DISCORD_TOKEN}:${env.SPOTIFY_CLIENT_SECRET ?? ""}`
+  );
+}
 const schema = z.object({
   DISCORD_TOKEN: z.string().min(20),
   DISCORD_APPLICATION_ID: z.string().regex(/^\d{16,22}$/),
@@ -82,6 +103,7 @@ const schema = z.object({
   SPOTIFY_CLIENT_ID: optionalText(),
   SPOTIFY_CLIENT_SECRET: optionalText(),
   SPOTIFY_REDIRECT_URI: optionalUrl(/^https?$/),
+  TOKEN_ENCRYPTION_KEY: optionalText(),
   SPOTIFY_COUNTRY: z.preprocess(
     (v) =>
       typeof v === "string" && v.trim() ? v.trim().toUpperCase() : undefined,
@@ -123,9 +145,21 @@ export function configFrom(raw: NodeJS.ProcessEnv) {
   if (
     e.SPOTIFY_REDIRECT_URI &&
     e.NODE_ENV === "production" &&
-    !e.SPOTIFY_REDIRECT_URI.startsWith("https://")
+    !e.SPOTIFY_REDIRECT_URI.startsWith("https://") &&
+    !isSpotifyLoopbackUri(e.SPOTIFY_REDIRECT_URI)
   ) {
-    throw Error("SPOTIFY_REDIRECT_URI must use HTTPS in production.");
+    throw Error(
+      "SPOTIFY_REDIRECT_URI must use HTTPS or a loopback IP (http://127.0.0.1/... or http://[::1]/...) in production.",
+    );
+  }
+  if (
+    e.TOKEN_ENCRYPTION_KEY &&
+    e.NODE_ENV === "production" &&
+    e.TOKEN_ENCRYPTION_KEY.length < 32
+  ) {
+    throw Error(
+      "TOKEN_ENCRYPTION_KEY must be at least 32 characters in production.",
+    );
   }
   if (
     e.DASHBOARD_ENABLED &&

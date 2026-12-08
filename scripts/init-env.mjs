@@ -47,6 +47,7 @@ const values = {
   REDIS_URL: "redis://:" + redis + "@127.0.0.1:6379",
   LAVALINK_NODES: JSON.stringify(lavalinkNodes),
   SESSION_SECRET: secret(),
+  TOKEN_ENCRYPTION_KEY: secret(),
 };
 
 let result = await readFile(

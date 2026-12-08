@@ -62,6 +62,7 @@ type CircuitState = {
 };
 
 export class AudioGateway {
+  readonly spotify: SpotifyClient;
   private readonly backend: Shoukaku;
   private readonly resolver: Resolver;
   private readonly configured: Map<string, AudioNode>;
@@ -108,6 +109,7 @@ export class AudioGateway {
           this.ranked(nodes, connection?.region ?? undefined)[0],
       },
     );
+    this.spotify = new SpotifyClient(options.spotify ?? {});
     this.resolver = new Resolver(
       () =>
         this.ranked(this.backend.nodes).map((n) => ({
@@ -121,7 +123,7 @@ export class AudioGateway {
         ? new MusicBrainz(options.musicBrainzContact)
         : undefined,
       options.onCache,
-      new SpotifyClient(options.spotify ?? {}),
+      this.spotify,
     );
     this.backend.on("ready", (name, resumed) =>
       this.background(this.ready(name, resumed)),
@@ -400,8 +402,9 @@ export class AudioGateway {
     query: string,
     requester: string,
     sources?: string[],
+    spotifyUserToken?: string,
   ): Promise<Track[]> {
-    return this.resolver.search(query, requester, sources);
+    return this.resolver.search(query, requester, sources, spotifyUserToken);
   }
   searchProgressive(
     query: string,
@@ -410,9 +413,30 @@ export class AudioGateway {
       sources?: string[];
       maxPlaylist?: number;
       signal?: AbortSignal;
+      spotifyUserToken?: string;
     },
   ): Promise<ProgressiveSearchResult> {
     return this.resolver.searchProgressive(query, requester, opts);
+  }
+  resolveImportProgressive(
+    items: Array<{
+      query?: string;
+      credit?: {
+        title: string;
+        artist: string;
+        length?: number;
+        isrc?: string;
+        album?: string;
+      };
+    }>,
+    requester: string,
+    opts?: {
+      sources?: string[];
+      maxPlaylist?: number;
+      signal?: AbortSignal;
+    },
+  ): Promise<ProgressiveSearchResult> {
+    return this.resolver.resolveImport(items, requester, opts);
   }
   async recommend(
     s: PlayerState,

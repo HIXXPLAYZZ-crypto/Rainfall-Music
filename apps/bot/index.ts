@@ -25,6 +25,11 @@ import { PlayerError } from "../../packages/engine/state.js";
 import { createControl, memberActor, type BotConfig } from "./control.js";
 import { createInteractions } from "./interactions.js";
 import { Panels } from "./panels.js";
+import {
+  downloadPlaylistAttachment,
+  isAudioAttachmentName,
+  playlistAttachmentFormat,
+} from "./attachments.js";
 
 export { commandData, commandPaths, registerCommands } from "./commands.js";
 export type { BotConfig } from "./control.js";
@@ -112,6 +117,8 @@ const publicReplyCommands = new Set([
   "prefix mode",
   "prefix reset",
   "prefix noprefix",
+  "spotify status",
+  "spotify disconnect",
 ]);
 
 function parseNoPrefixWords(
@@ -329,6 +336,23 @@ export function parsePrefixCommand(
   if (rawName === "q" || rawName === "queue") {
     const parsed = parseQueueWords(words, rest, strict);
     return parsed ? { ...parsed, trigger } : null;
+  }
+  if (rawName === "spotify") {
+    const sub = words[0]?.toLowerCase() ?? "status";
+    if (sub === "status") {
+      if (strict && words.length > 1) return null;
+      return { command: "spotify status", args: {}, trigger };
+    }
+    if (sub === "disconnect" || sub === "unlink") {
+      if (strict && words.length > 1) return null;
+      return { command: "spotify disconnect", args: {}, trigger };
+    }
+    return null;
+  }
+  if (rawName === "import") {
+    if (!rest && options.attachmentUrl) return null;
+    if (strict && !rest) return null;
+    return { command: "queue import", args: { urls: rest }, trigger };
   }
   const zeroArg = zeroArgTextCommands[rawName];
   if (zeroArg) {
@@ -593,28 +617,74 @@ export function createGateway(
     if (!cfg.prefixMode) return;
     const file = m.attachments?.first();
     const validAttachmentUrl =
-      file &&
-      file.size <= 24 * 1024 * 1024 &&
-      /\.(mp3|wav|flac|ogg|aac|m4a)$/i.test(file.name ?? "")
+      file && file.size <= 24 * 1024 * 1024 && isAudioAttachmentName(file.name)
         ? file.url
         : undefined;
-    const parsed = parsePrefixCommand(m.content, {
-      prefix: cfg.prefix,
-      botId: client.user?.id,
-      allowNoPrefix: cfg.noPrefix.has(m.author.id ?? m.member.id),
-      attachmentUrl: validAttachmentUrl,
-    });
+    const playlistFile =
+      file && playlistAttachmentFormat(file.name) ? file : undefined;
+    const trimmed = m.content.trim();
+    const afterPrefix =
+      cfg.prefix && trimmed.startsWith(cfg.prefix)
+        ? trimmed.slice(cfg.prefix.length).trim()
+        : "";
+    if (/^spotify\s+(?:connect|link)\b/i.test(afterPrefix)) {
+      await m.reply({
+        content:
+          "Run the private `/spotify connect` slash command to link your Spotify account safely.",
+        allowedMentions: { parse: [], repliedUser: false },
+      });
+      return;
+    }
+    let parsed: ParsedPrefixCommand | null = null;
+    if (
+      playlistFile &&
+      trimmed.startsWith(cfg.prefix) &&
+      /^(?:p(?:lay)?|import)$/i.test(afterPrefix)
+    ) {
+      try {
+        const downloaded = await downloadPlaylistAttachment(playlistFile);
+        parsed = {
+          command: "queue import",
+          args: { urls: downloaded.content, format: downloaded.format },
+          trigger: "prefix",
+        };
+      } catch (e) {
+        const msg =
+          e instanceof PublicError
+            ? e.message
+            : "Unable to read the attached playlist file.";
+        await m.reply({
+          content: msg,
+          allowedMentions: { parse: [], repliedUser: false },
+        });
+        return;
+      }
+    } else {
+      parsed = parsePrefixCommand(m.content, {
+        prefix: cfg.prefix,
+        botId: client.user?.id,
+        allowNoPrefix: cfg.noPrefix.has(m.author.id ?? m.member.id),
+        attachmentUrl: validAttachmentUrl,
+      });
+    }
+    if (
+      parsed &&
+      (parsed.command === "play" || parsed.command === "queue import") &&
+      !String(parsed.args.query ?? parsed.args.urls ?? "").trim()
+    ) {
+      parsed = null;
+    }
     if (!parsed) {
-      const trimmed = m.content.trim();
       if (
         file &&
         !validAttachmentUrl &&
+        !playlistFile &&
         trimmed.startsWith(cfg.prefix) &&
-        /^p(?:lay)?$/i.test(trimmed.slice(cfg.prefix.length).trim())
+        /^(?:p(?:lay)?|import)$/i.test(afterPrefix)
       ) {
         await m.reply({
           content:
-            "Attach an MP3, WAV, FLAC, OGG, AAC or M4A file up to 24 MiB.",
+            "Attach an MP3/WAV/FLAC/OGG/AAC/M4A file (up to 24 MiB) or a .csv/.txt playlist export (up to 256 KiB).",
           allowedMentions: { parse: [], repliedUser: false },
         });
       }

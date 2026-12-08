@@ -83,10 +83,21 @@ export interface NodeView {
   memoryUsedRatio?: number;
 }
 export class PublicError extends Error {}
+export interface SpotifyConnectPrompt {
+  authorizeUrl: string;
+  state: string;
+  redirectUri: string;
+}
+
 export interface Platform {
   userLocale?(id: string): Promise<string | null>;
   warning?(guildId: string): string | null;
   importProgress?(guildId: string): ImportProgress | null;
+  completeSpotifyOAuth?(params: {
+    code: string;
+    state: string;
+    expectedUserId?: string;
+  }): Promise<Result>;
   read(guildId: string): Promise<Snapshot>;
   execute(
     guildId: string,

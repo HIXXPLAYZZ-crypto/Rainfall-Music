@@ -2,6 +2,7 @@ import {
   createCipheriv,
   createDecipheriv,
   createHash,
+  hkdfSync,
   randomBytes,
 } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";
@@ -27,6 +28,12 @@ export interface SpotifyUserTokens {
   accessToken: string;
   refreshToken?: string;
   expiresAt: number;
+  scope?: string;
+}
+export interface SpotifyProfile {
+  id: string;
+  displayName?: string;
+  product?: string;
 }
 export interface SpotifyOptions {
   clientId?: string;
@@ -37,11 +44,19 @@ export interface SpotifyOptions {
   fetchFn?: typeof fetch;
 }
 
+export type SpotifyErrorKind =
+  | "config"
+  | "auth_required"
+  | "token_invalid"
+  | "restricted"
+  | "not_found"
+  | "rate_limit"
+  | "upstream";
+
 export class SpotifyApiError extends Error {
   constructor(
     readonly status: number,
-    readonly kind:
-      "auth" | "restricted" | "not_found" | "rate_limit" | "upstream",
+    readonly kind: SpotifyErrorKind,
     message: string,
   ) {
     super(message);
@@ -86,6 +101,11 @@ const spSearch = z.object({
 });
 const spArtistObj = z.object({ name: z.string().min(1).max(200) });
 const spTopTracks = z.object({ tracks: z.array(spTrack) });
+const spProfile = z.object({
+  id: z.string().min(1).max(120),
+  display_name: z.string().max(200).nullable().optional(),
+  product: z.string().max(64).nullable().optional(),
+});
 
 const SHORT_HOSTS = new Set(["spotify.link", "spoti.fi"]);
 const TARGET_HOSTS = new Set(["open.spotify.com", "play.spotify.com"]);
@@ -137,7 +157,15 @@ export function parseSpotifyTarget(input: string): SpotifyTarget | undefined {
 }
 
 function keyBytes(secret: string): Buffer {
-  return createHash("sha256").update(secret, "utf8").digest();
+  return Buffer.from(
+    hkdfSync(
+      "sha256",
+      Buffer.from(secret, "utf8"),
+      Buffer.from("rainfall-spotify-token-v1", "utf8"),
+      Buffer.from("aes-256-gcm", "utf8"),
+      32,
+    ),
+  );
 }
 
 export function sealSpotifyToken(secret: string, plaintext: string): string {
@@ -203,7 +231,16 @@ async function readJsonLimited(
     parts.push(chunk.value);
   }
   if (!total) return null;
-  return JSON.parse(Buffer.concat(parts).toString("utf8"));
+  try {
+    return JSON.parse(Buffer.concat(parts).toString("utf8"));
+  } catch {
+    if (!res.ok) return null;
+    throw new SpotifyApiError(
+      502,
+      "upstream",
+      "Spotify returned an unexpected response format.",
+    );
+  }
 }
 
 export class SpotifyClient {
@@ -230,17 +267,18 @@ export class SpotifyClient {
   authorizeUrl(
     state: string,
     codeChallenge: string,
-    scope = "playlist-read-private playlist-read-collaborative",
+    scope = "playlist-read-private playlist-read-collaborative user-read-private",
+    showDialog = false,
   ): string {
     if (!this.opts.clientId || !this.opts.redirectUri) {
       throw new SpotifyApiError(
         400,
-        "auth",
+        "config",
         "Spotify user OAuth is not configured on this server.",
       );
     }
     const url = new URL("https://accounts.spotify.com/authorize");
-    url.search = new URLSearchParams({
+    const params = new URLSearchParams({
       response_type: "code",
       client_id: this.opts.clientId,
       scope,
@@ -248,7 +286,9 @@ export class SpotifyClient {
       state,
       code_challenge_method: "S256",
       code_challenge: codeChallenge,
-    }).toString();
+    });
+    if (showDialog) params.set("show_dialog", "true");
+    url.search = params.toString();
     return url.href;
   }
 
@@ -259,8 +299,8 @@ export class SpotifyClient {
     if (!this.opts.clientId || !this.opts.redirectUri) {
       throw new SpotifyApiError(
         400,
-        "auth",
-        "Spotify OAuth is not configured.",
+        "config",
+        "Spotify OAuth is not configured on this server.",
       );
     }
     const headers: Record<string, string> = {
@@ -291,14 +331,17 @@ export class SpotifyClient {
     if (!res.ok || !json.success) {
       throw new SpotifyApiError(
         res.status || 401,
-        "auth",
-        "Spotify authorization failed.",
+        res.status >= 500 ? "upstream" : "token_invalid",
+        res.status >= 500
+          ? "Spotify authorization service is temporarily unavailable."
+          : "Spotify authorization code was rejected or expired. Run /spotify connect again.",
       );
     }
     return {
       accessToken: json.data.access_token,
       refreshToken: json.data.refresh_token,
       expiresAt: Date.now() + Math.max(30, json.data.expires_in - 60) * 1000,
+      ...(json.data.scope ? { scope: json.data.scope } : {}),
     };
   }
 
@@ -306,7 +349,7 @@ export class SpotifyClient {
     if (!this.opts.clientId) {
       throw new SpotifyApiError(
         400,
-        "auth",
+        "config",
         "Spotify client is not configured.",
       );
     }
@@ -336,14 +379,39 @@ export class SpotifyClient {
     if (!res.ok || !json.success) {
       throw new SpotifyApiError(
         res.status || 401,
-        "auth",
-        "Spotify session expired. Reconnect Spotify.",
+        res.status >= 500 ? "upstream" : "token_invalid",
+        res.status >= 500
+          ? "Spotify token refresh failed temporarily. Try again shortly."
+          : "Your Spotify session expired or access was revoked. Run /spotify connect to re-link your account.",
       );
     }
     return {
       accessToken: json.data.access_token,
       refreshToken: json.data.refresh_token ?? refreshToken,
       expiresAt: Date.now() + Math.max(30, json.data.expires_in - 60) * 1000,
+      ...(json.data.scope ? { scope: json.data.scope } : {}),
+    };
+  }
+
+  async fetchProfile(
+    userAccessToken: string,
+    signal?: AbortSignal,
+  ): Promise<SpotifyProfile> {
+    const raw = await this.apiGet("/me", userAccessToken, signal);
+    const parsed = spProfile.safeParse(raw);
+    if (!parsed.success) {
+      throw new SpotifyApiError(
+        502,
+        "upstream",
+        "Unexpected Spotify profile response.",
+      );
+    }
+    return {
+      id: parsed.data.id,
+      ...(parsed.data.display_name
+        ? { displayName: parsed.data.display_name }
+        : {}),
+      ...(parsed.data.product ? { product: parsed.data.product } : {}),
     };
   }
 
@@ -388,9 +456,9 @@ export class SpotifyClient {
   private async clientToken(forceRefresh = false): Promise<string> {
     if (!this.opts.clientId || !this.opts.clientSecret) {
       throw new SpotifyApiError(
-        401,
-        "auth",
-        "Spotify API credentials are not configured.",
+        400,
+        "config",
+        "Spotify API credentials are not configured on this server.",
       );
     }
     if (
@@ -439,8 +507,8 @@ export class SpotifyClient {
         if (!res.ok || !parsed.success) {
           throw new SpotifyApiError(
             res.status || 401,
-            "auth",
-            "Spotify API authentication failed.",
+            res.status >= 500 ? "upstream" : "token_invalid",
+            "Spotify API app authentication failed.",
           );
         }
         const ttl = Math.max(30, parsed.data.expires_in - 60);
@@ -526,12 +594,24 @@ export class SpotifyClient {
             "rate_limit",
             "Spotify API is rate-limited. Try again shortly.",
           );
-        if (res.status === 401 || res.status === 403)
+        if (res.status === 401) {
           throw new SpotifyApiError(
-            res.status,
-            "restricted",
-            "This Spotify resource is restricted by Spotify API access policy.",
+            401,
+            userAccessToken ? "token_invalid" : "auth_required",
+            userAccessToken
+              ? "Your Spotify authorization expired or was revoked. Run /spotify connect to re-link your account."
+              : "Spotify user authentication is required for this resource. Run /spotify connect first.",
           );
+        }
+        if (res.status === 403) {
+          throw new SpotifyApiError(
+            403,
+            "restricted",
+            url.pathname.includes("/playlists/") || Boolean(userAccessToken)
+              ? "Spotify API policy denied access to this playlist (HTTP 403). In Spotify Development Mode, only playlists you own or collaborate on with an allowlisted Spotify account can be fetched via API. For third-party or editorial playlists, import a CSV or TXT file in /queue import or the control panel."
+              : "This Spotify resource is restricted by Spotify API access policy.",
+          );
+        }
         throw new SpotifyApiError(
           res.status,
           "upstream",
@@ -640,16 +720,49 @@ export class SpotifyClient {
       }
       return out;
     }
-    // Playlist resolution uses /playlists/{id}/items (user OAuth required on Dev Mode).
+    // Playlist resolution uses /playlists/{id}/items (user OAuth required).
+    if (!this.configured) {
+      throw new SpotifyApiError(
+        400,
+        "config",
+        "Spotify API credentials are not configured on this server.",
+      );
+    }
+    if (!userAccessToken) {
+      throw new SpotifyApiError(
+        401,
+        "auth_required",
+        "Spotify playlist playback requires linking your Spotify account with /spotify connect, or importing a CSV/TXT playlist via /queue import or the panel.",
+      );
+    }
     const out: SpotifyCredit[] = [];
+    const seen = new Set<string>();
     let next: string | null =
       `/playlists/${target.id}/items?limit=50&market=${this.market}`;
     while (next && out.length < cap) {
+      if (seen.has(next)) break;
+      seen.add(next);
       const pageRaw = await this.apiGet(next, userAccessToken, signal);
       const page = spPage.parse(pageRaw);
       for (const entry of page.items) {
-        const row = entry as { track?: unknown; item?: unknown };
-        const candidate = spTrack.safeParse(row?.track ?? row?.item ?? entry);
+        if (!entry || typeof entry !== "object") continue;
+        const row = entry as {
+          is_local?: boolean;
+          item?: unknown;
+          track?: unknown;
+        };
+        if (row.is_local === true) continue;
+        const rawCandidate = row.item ?? row.track ?? entry;
+        if (
+          rawCandidate &&
+          typeof rawCandidate === "object" &&
+          "type" in rawCandidate &&
+          typeof (rawCandidate as { type?: unknown }).type === "string" &&
+          (rawCandidate as { type: string }).type !== "track"
+        ) {
+          continue;
+        }
+        const candidate = spTrack.safeParse(rawCandidate);
         if (!candidate.success || candidate.data.is_playable === false)
           continue;
         out.push(toCredit(candidate.data));
@@ -661,7 +774,7 @@ export class SpotifyClient {
       throw new SpotifyApiError(
         404,
         "not_found",
-        "This Spotify playlist has no importable tracks.",
+        "This Spotify playlist has no playable tracks.",
       );
     }
     return out;

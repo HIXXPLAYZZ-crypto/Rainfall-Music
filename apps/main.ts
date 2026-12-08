@@ -1,7 +1,11 @@
 import { resolve } from "node:path";
 import { Events, PermissionFlagsBits as P } from "discord.js";
 import pino from "pino";
-import { configFrom } from "../packages/core/config.js";
+import {
+  configFrom,
+  isSpotifyLoopbackUri,
+  spotifyTokenSecret,
+} from "../packages/core/config.js";
 import { dbClient, Store } from "../packages/core/store.js";
 import {
   memoryRedisClient,
@@ -14,7 +18,7 @@ import { monitor } from "../packages/core/monitor.js";
 import { AudioGateway } from "../packages/engine/index.js";
 import type { SearchSource } from "../packages/engine/providers.js";
 import { createDiscordClient, createGateway } from "./bot/index.js";
-import { createDashboard } from "./api/server.js";
+import { createDashboard, createSpotifyCallbackServer } from "./api/server.js";
 import { dashboardPort } from "./api/adapter.js";
 
 async function main() {
@@ -30,9 +34,14 @@ async function main() {
       "sessionSecret",
       "access_token",
       "refresh_token",
+      "encryptedAccess",
+      "encryptedRefresh",
+      "code_verifier",
       "*.token",
       "*.password",
       "*.auth",
+      "*.access_token",
+      "*.refresh_token",
       "*.secret",
       "*.clientSecret",
       "*.sessionSecret",
@@ -197,6 +206,7 @@ async function main() {
     metric: metrics.observe,
     count: metrics.command,
     cacheHit: metrics.cache,
+    spotifySecret: spotifyTokenSecret(env),
     lyrics: {
       directory: env.LYRICS_DIRECTORY,
       endpoint: env.LYRICS_ENDPOINT,
@@ -335,6 +345,7 @@ async function main() {
           sessionSecret: env.SESSION_SECRET!,
           assetsDir: resolve("dist/dashboard"),
           kv: cache.kv(),
+          spotifyCallback: (p) => platform.completeSpotifyOAuth(p),
           log: (event, requestId) =>
             logger.info({ event, requestId }, "Dashboard request"),
         },
@@ -345,6 +356,34 @@ async function main() {
         web.closeAllConnections();
         web.close();
       });
+    }
+    if (
+      env.SPOTIFY_REDIRECT_URI &&
+      isSpotifyLoopbackUri(env.SPOTIFY_REDIRECT_URI)
+    ) {
+      const spUrl = new URL(env.SPOTIFY_REDIRECT_URI);
+      const spPort = spUrl.port ? Number(spUrl.port) : 80;
+      const samePort = env.DASHBOARD_ENABLED && spPort === env.PORT;
+      if (!samePort && spPort >= 1024 && spPort <= 65535) {
+        const spServer = createSpotifyCallbackServer({
+          origin: spUrl.origin,
+          path: spUrl.pathname,
+          completeSpotifyOAuth: (p) => platform.completeSpotifyOAuth(p),
+          log: (event, requestId) =>
+            logger.info({ event, requestId }, "Spotify OAuth callback"),
+        });
+        spServer.on("error", (err) => {
+          logger.warn(
+            { err: err instanceof Error ? err.message : "listen error" },
+            "Spotify loopback OAuth listener unavailable; modal completion remains active",
+          );
+        });
+        spServer.listen(spPort, "127.0.0.1");
+        teardown.push(() => {
+          spServer.closeAllConnections();
+          spServer.close();
+        });
+      }
     }
     const cleanup = () => {
       if (env.SHARD_ID === 0)

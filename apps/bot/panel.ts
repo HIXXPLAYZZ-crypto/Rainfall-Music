@@ -66,8 +66,9 @@ export function parsePanelId(id: string) {
 
 const extra: [string, LabelKey | string][] = [
   ["add", "add"],
+  ["import", "Import playlist"],
+  ["spotify", "Spotify account"],
   ["search", "Search"],
-  ["previous", "previous"],
   ["restart", "Restart"],
   ["seek", "Seek to time"],
   ["rewind", "Rewind 15 seconds"],
@@ -76,7 +77,6 @@ const extra: [string, LabelKey | string][] = [
   ["shuffle", "shuffle"],
   ["loop", "loop"],
   ["autoplay", "autoplay"],
-  ["queue", "queue"],
   ["remove", "Remove a track"],
   ["movequeue", "Move a track"],
   ["jump", "Jump to a track"],
@@ -94,11 +94,18 @@ const extra: [string, LabelKey | string][] = [
 
 export const editFields: Record<
   string,
-  { title: string; fields: [string, string, number][] }
+  {
+    title: string;
+    fields: [string, string, number, ("short" | "paragraph")?][];
+  }
 > = {
   add: {
     title: "Add music",
     fields: [["query", "Track, artist or URL", 2048]],
+  },
+  import: {
+    title: "Import playlist (CSV, TXT or URLs)",
+    fields: [["urls", "Paste CSV, TXT tracklist, or URLs", 4000, "paragraph"]],
   },
   search: {
     title: "Search music",

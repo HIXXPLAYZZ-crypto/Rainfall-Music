@@ -82,13 +82,20 @@ const listName = str(
   undefined,
   100,
 );
-const urls = str(
-  "urls",
-  "One permitted track URL or search per line",
-  true,
-  undefined,
-  4000,
-);
+const urls = (required = true) =>
+  str(
+    "urls",
+    "Track URLs, queries, CSV rows or playlist text",
+    required,
+    undefined,
+    4000,
+  );
+const playlistFile: Option = {
+  type: O.Attachment,
+  name: "file",
+  description: "Upload a .csv or .txt playlist export (up to 256 KiB)",
+  required: false,
+};
 const role: Option = {
   type: O.Role,
   name: "role",
@@ -106,7 +113,7 @@ const secs = integer("seconds", "Time in seconds", 0, 604800);
 const attachment: Option = {
   type: O.Attachment,
   name: "attachment",
-  description: "An audio file permitted by the server",
+  description: "An audio file or .csv/.txt playlist export",
   required: false,
 };
 const kind = str("kind", "Library category", false, [
@@ -303,7 +310,10 @@ const groups: Record<
       ]),
       def("save", "Save the queue into your library", [listName]),
       def("load", "Queue a saved playlist", [listName]),
-      def("import", "Queue a list of tracks", [urls]),
+      def("import", "Queue tracks from CSV, TXT or URLs", [
+        urls(false),
+        playlistFile,
+      ]),
     ],
   },
   playlist: {
@@ -321,7 +331,11 @@ const groups: Record<
       def("play", "Queue a playlist", [listName]),
       def("list", "List your playlists", [page]),
       def("view", "View playlist contents", [listName, page]),
-      def("import", "Import music into a playlist", [listName, urls]),
+      def("import", "Import tracks from CSV, TXT or URLs", [
+        listName,
+        urls(false),
+        playlistFile,
+      ]),
       def("export", "Export a playlist as a private file", [listName]),
       def("share", "Get the sharing reference for a playlist", [listName]),
       def("privacy", "Change playlist visibility", [
@@ -472,6 +486,20 @@ const groups: Record<
         ]),
       ]),
       def("delete", "Delete your personal music data", [confirm]),
+    ],
+  },
+  spotify: {
+    description: "Link or manage your personal Spotify authorization",
+    commands: [
+      def(
+        "connect",
+        "Link your Spotify account via OAuth for personal playlists",
+      ),
+      def("status", "Check your linked Spotify status and API support"),
+      def(
+        "disconnect",
+        "Unlink your Spotify account and delete encrypted tokens",
+      ),
     ],
   },
   dev: {

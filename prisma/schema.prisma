@@ -44,6 +44,18 @@ model User {
   interests Interest[]
   playlists Playlist[]
   listens Listen[]
+  spotify SpotifyAccount?
+}
+model SpotifyAccount {
+  userId String @id
+  user User @relation(fields:[userId],references:[id],onDelete:Cascade)
+  encryptedAccess String
+  encryptedRefresh String
+  expiresAt DateTime
+  scope String
+  displayName String?
+  product String?
+  updatedAt DateTime @updatedAt
 }
 model Track {
   key String @id
