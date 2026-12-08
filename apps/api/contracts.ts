@@ -52,6 +52,7 @@ export interface WebView {
   operator: boolean;
   settings: {
     volume: number;
+    maxVolume?: number;
     maxQueue: number;
     djRoles: string[];
     language: string;

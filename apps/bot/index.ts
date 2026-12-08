@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import {
   Client,
   Events,
@@ -20,6 +21,7 @@ import {
   type Args,
   type Platform,
 } from "../../packages/core/contracts.js";
+import { PlayerError } from "../../packages/engine/state.js";
 import { createControl, memberActor, type BotConfig } from "./control.js";
 import { createInteractions } from "./interactions.js";
 import { Panels } from "./panels.js";
@@ -652,12 +654,16 @@ export function createGateway(
         allowedMentions: { parse: [], repliedUser: false },
       });
     } catch (e) {
-      if (!(e instanceof PublicError)) log("discord.prefix", e);
+      const userVisible = e instanceof PublicError || e instanceof PlayerError;
+      let ref: string | undefined;
+      if (!userVisible) {
+        ref = randomBytes(4).toString("hex");
+        log("discord.prefix#" + ref, e);
+      }
       await m.reply({
-        content:
-          e instanceof PublicError
-            ? e.message.slice(0, 1800)
-            : "Playback request failed.",
+        content: userVisible
+          ? e.message.slice(0, 1800)
+          : "Playback request failed." + (ref ? " (ref: " + ref + ")" : ""),
         allowedMentions: { parse: [], repliedUser: false },
       });
     }

@@ -165,13 +165,15 @@ export class Transient {
     );
   }
   kv() {
+    const normalize = (key: string) =>
+      key.startsWith("web:") ? key : "web:" + key;
     return {
-      get: (key: string) => this.key("web:" + key),
+      get: (key: string) => this.key(normalize(key)),
       set: (key: string, value: string, ttl: number) =>
-        this.put("web:" + key, value, ttl),
-      take: (key: string) => this.client.getDel("sonata:web:" + key),
+        this.put(normalize(key), value, ttl),
+      take: (key: string) => this.client.getDel("sonata:" + normalize(key)),
       del: async (key: string) => {
-        await this.client.del("sonata:web:" + key);
+        await this.client.del("sonata:" + normalize(key));
       },
     };
   }

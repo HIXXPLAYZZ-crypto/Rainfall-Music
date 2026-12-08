@@ -8,6 +8,8 @@ export interface Credit {
   artist: string;
   length?: number;
   isrc?: string;
+  album?: string;
+  explicit?: boolean;
 }
 
 export type CatalogKey = { isrc: string } | { resource: string };
@@ -59,14 +61,28 @@ export function catalogKey(text: string): CatalogKey | undefined {
     .replace(/-/g, "")
     .toUpperCase();
   if (/^[A-Z]{2}[A-Z0-9]{3}\d{7}$/.test(code)) return { isrc: code };
+  const spUri =
+    /^spotify:(track|album|playlist|artist):([A-Za-z0-9]{22})$/i.exec(
+      text.trim(),
+    );
+  if (spUri) {
+    return {
+      resource: `https://open.spotify.com/${spUri[1]!.toLowerCase()}/${spUri[2]!}`,
+    };
+  }
   if (!/^https?:/i.test(text)) return;
   const u = checkedUrl(text);
   const p = u.pathname;
   const host = u.hostname.toLowerCase();
-  if (host === "open.spotify.com") {
+  if (host === "open.spotify.com" || host === "play.spotify.com") {
     const m =
-      /^\/(?:intl-[a-z]+\/)?(track|album|playlist)\/([A-Za-z0-9]{22})$/.exec(p);
-    if (m) return { resource: `https://open.spotify.com/${m[1]}/${m[2]}` };
+      /^\/(?:intl-[a-z-]+\/)?(track|album|playlist|artist)\/([A-Za-z0-9]{22})$/i.exec(
+        p,
+      );
+    if (m)
+      return {
+        resource: `https://open.spotify.com/${m[1]!.toLowerCase()}/${m[2]!}`,
+      };
   }
   if (["deezer.com", "www.deezer.com"].includes(host)) {
     const m = /^\/(?:[a-z]{2}\/)?(track|album|playlist)\/(\d+)$/.exec(p);
@@ -165,7 +181,7 @@ export class MusicBrainz {
     }
   }
   private userAgent() {
-    return "SonataDiscord/1.0 (" + this.contact + ")";
+    return "RainfallMusicDiscord/1.0 (" + this.contact + ")";
   }
   private async get(
     path: string,
@@ -326,15 +342,45 @@ export function matchCredit(
       .toLowerCase()
       .replace(/[^\p{L}\p{N}]+/gu, " ")
       .trim();
+  const cleanTitle = (s: string) =>
+    normalize(
+      s.replace(
+        /\s*(?:\(|\[)\s*(?:official(?:\s+music)?\s*(?:audio|video)|audio|lyric(?:s)?\s*video)\s*(?:\)|\])/gi,
+        " ",
+      ),
+    );
+  const cleanArtist = (s: string) =>
+    normalize(s.replace(/\s*(?:-\s*topic|vevo|official)$/i, ""));
   const titleNorm = normalize(credit.title);
-  const artistNorm = normalize(credit.artist);
+  const artistNorm = cleanArtist(credit.artist);
+  const primaryArtist =
+    artistNorm.split(/[,&]|feat\.?|ft\.?/)[0]?.trim() ?? artistNorm;
+  const creditIsrc = credit.isrc?.replace(/-/g, "").toUpperCase();
+  const artistMatches = (trackArtist: string) => {
+    if (!artistNorm) return true;
+    const cand = cleanArtist(trackArtist);
+    return (
+      cand === artistNorm ||
+      cand.includes(artistNorm) ||
+      artistNorm.includes(cand) ||
+      (primaryArtist.length >= 2 && cand.includes(primaryArtist))
+    );
+  };
+  const durationOk = (durationMs: number) =>
+    !credit.length || Math.abs(credit.length - durationMs) <= 8000;
   return (
-    tracks.find((t) => credit.isrc && credit.isrc === t.isrc) ??
     tracks.find(
       (t) =>
-        normalize(t.title) === titleNorm &&
-        (!artistNorm || normalize(t.artist) === artistNorm) &&
-        (!credit.length || Math.abs(credit.length - t.durationMs) <= 4000),
+        creditIsrc &&
+        t.isrc &&
+        creditIsrc === t.isrc.replace(/-/g, "").toUpperCase(),
+    ) ??
+    tracks.find(
+      (t) =>
+        (normalize(t.title) === titleNorm ||
+          cleanTitle(t.title) === titleNorm) &&
+        artistMatches(t.artist) &&
+        durationOk(t.durationMs),
     )
   );
 }

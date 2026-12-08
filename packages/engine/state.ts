@@ -289,16 +289,26 @@ export function transition(
           bounded(a.value, 0, Math.min(100, limits.maxVolume ?? 100)),
         ),
       };
-    case "seek":
-    case "restart": {
+    case "seek": {
       const t = requireCurrent(s);
       if (!t.seekable || t.isStream)
         throw new PlayerError("This stream cannot be sought.");
       return {
         ...s,
         positionMs: Math.floor(
-          bounded("value" in a ? a.value : 0, 0, Math.max(0, t.durationMs - 1)),
+          bounded(a.value, 0, Math.max(0, t.durationMs - 1)),
         ),
+        updatedAt: now,
+        seekRevision: s.seekRevision + 1,
+      };
+    }
+    case "restart": {
+      const t = requireCurrent(s);
+      if (t.isStream)
+        throw new PlayerError("Live streams cannot be restarted.");
+      return {
+        ...s,
+        positionMs: 0,
         updatedAt: now,
         seekRevision: s.seekRevision + 1,
       };

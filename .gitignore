@@ -5,3 +5,4 @@ coverage/
 work/
 *.log
 *.tsbuildinfo
+backups/

@@ -266,6 +266,7 @@ export function dashboardPort(
         operator: ownerIds.includes(userId),
         settings: {
           volume: settings.defaultVolume,
+          maxVolume: settings.maxVolume,
           maxQueue: settings.maxQueue,
           language: settings.language,
           djRoles: canManage ? settings.djRoleIds : [],

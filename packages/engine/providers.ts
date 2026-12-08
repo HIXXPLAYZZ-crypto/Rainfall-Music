@@ -6,8 +6,36 @@ import {
   type Track as BackendTrack,
 } from "shoukaku";
 import { checkedUrl, MediaStore } from "./media.js";
-import { catalogKey, matchCredit, type MusicBrainz } from "./catalog.js";
+import {
+  catalogKey,
+  matchCredit,
+  type Credit,
+  type MusicBrainz,
+} from "./catalog.js";
+import {
+  SpotifyApiError,
+  isShortSpotifyUrl,
+  parseSpotifyTarget,
+  type SpotifyClient,
+} from "./spotify.js";
 import type { Track } from "./state.js";
+
+export interface ImportProgress {
+  total: number;
+  loaded: number;
+  skipped: number;
+  active: boolean;
+}
+export interface ProgressiveSearchResult {
+  initial: Track[];
+  totalExpected?: number;
+  continueLoading?: (opts: {
+    maxQueue?: number;
+    signal?: AbortSignal;
+    onBatch: (tracks: Track[], progress: ImportProgress) => Promise<void>;
+    onProgress?: (progress: ImportProgress) => void;
+  }) => Promise<void>;
+}
 
 export type SearchSource =
   "soundcloud" | "youtube" | "ytmusic" | "spotify" | "deezer";
@@ -254,7 +282,8 @@ function normalize(t: BackendTrack, requester: string, source: string): Track {
   const url = source === "local" ? undefined : publicHttps(info.uri);
   if (url) track.url = url;
   if (artwork) track.artwork = artwork;
-  if (info.isrc) track.isrc = clean(info.isrc, 32);
+  if (info.isrc)
+    track.isrc = clean(info.isrc, 32).replace(/-/g, "").toUpperCase();
   if (extra.albumName) track.album = clean(extra.albumName, 160);
   if (extra.genre) track.genre = clean(extra.genre, 64);
   if (typeof extra.isExplicit === "boolean") track.explicit = extra.isExplicit;
@@ -277,7 +306,197 @@ export class Resolver {
     private readonly media?: MediaStore,
     private readonly catalog?: MusicBrainz,
     private readonly onCache?: (hit: boolean) => void,
+    private readonly spotify?: SpotifyClient,
   ) {}
+  private stamp(tracks: Track[], requester: string): Track[] {
+    return tracks.map((t) => ({
+      ...t,
+      id: randomUUID(),
+      requestedBy: requester,
+    }));
+  }
+
+  async searchProgressive(
+    raw: string,
+    requester: string,
+    opts?: {
+      sources?: string[];
+      maxPlaylist?: number;
+      signal?: AbortSignal;
+    },
+  ): Promise<ProgressiveSearchResult> {
+    const input = raw.trim();
+    if (!input || input.length > 4096 || /[\p{Cc}]/u.test(input)) {
+      throw new Error("Enter a song name or a public HTTPS URL.");
+    }
+    const order = (opts?.sources ?? this.sources).filter(
+      (s): s is SearchSource => this.sources.includes(s as SearchSource),
+    );
+    const maxPlaylist = Math.max(1, Math.min(500, opts?.maxPlaylist ?? 250));
+    const prep = await this.prepareInput(
+      input,
+      order,
+      maxPlaylist,
+      opts?.signal,
+    );
+    if ("tracks" in prep) {
+      return { initial: this.stamp(prep.tracks, requester) };
+    }
+    if ("manifest" in prep) {
+      const entries = prep.manifest.slice(0, maxPlaylist);
+      let firstIdx = -1;
+      let firstTrack: Track | undefined;
+      for (let i = 0; i < entries.length; i++) {
+        if (opts?.signal?.aborted) break;
+        try {
+          const [t] = await this.load(entries[i]!, order, true);
+          if (t) {
+            firstIdx = i;
+            firstTrack = t;
+            break;
+          }
+        } catch {
+          // Continue scanning until the first playable entry succeeds.
+        }
+      }
+      if (!firstTrack) {
+        throw new Error("A playlist item is unavailable.");
+      }
+      const total = entries.length;
+      const startFrom = firstIdx + 1;
+      return {
+        initial: this.stamp([firstTrack], requester),
+        totalExpected: total,
+        continueLoading:
+          startFrom >= total
+            ? undefined
+            : async (hooks) => {
+                let loaded = 1;
+                let skipped = firstIdx;
+                const cap = Math.min(total, hooks.maxQueue ?? total);
+                for (let i = startFrom; i < total && loaded < cap; i++) {
+                  if (hooks.signal?.aborted || opts?.signal?.aborted) break;
+                  try {
+                    const [t] = await this.load(entries[i]!, order, true);
+                    if (t) {
+                      loaded++;
+                      await hooks.onBatch(this.stamp([t], requester), {
+                        total,
+                        loaded,
+                        skipped,
+                        active: true,
+                      });
+                    } else {
+                      skipped++;
+                    }
+                  } catch {
+                    skipped++;
+                  }
+                }
+                hooks.onProgress?.({ total, loaded, skipped, active: false });
+              },
+      };
+    }
+
+    const credits = prep.credits;
+    if (credits.length <= 1) {
+      const credit = credits[0];
+      if (!credit) return { initial: [] };
+      const single = await this.resolveCreditTrack(credit, order, prep.nodes);
+      return { initial: this.stamp(single ? [single] : [], requester) };
+    }
+
+    // Multi-credit progressive import: start playback on first playable track.
+    let firstIdx = -1;
+    let firstTrack: Track | undefined;
+    for (let i = 0; i < credits.length; i++) {
+      if (opts?.signal?.aborted) break;
+      const resolved = await this.resolveCreditTrack(
+        credits[i]!,
+        order,
+        prep.nodes,
+      );
+      if (resolved) {
+        firstIdx = i;
+        firstTrack = resolved;
+        break;
+      }
+    }
+    if (!firstTrack) {
+      throw new Error(
+        "No playable tracks could be matched from this collection.",
+      );
+    }
+    const total = credits.length;
+    const startFrom = firstIdx + 1;
+    return {
+      initial: this.stamp([firstTrack], requester),
+      totalExpected: total,
+      continueLoading:
+        startFrom >= total
+          ? undefined
+          : async (hooks) => {
+              let loaded = 1;
+              let skipped = firstIdx;
+              const cap = Math.min(total, hooks.maxQueue ?? total);
+              const chunkSize = 6;
+              for (
+                let offset = startFrom;
+                offset < total && loaded < cap;
+                offset += chunkSize
+              ) {
+                if (hooks.signal?.aborted || opts?.signal?.aborted) break;
+                const remainingBudget = cap - loaded;
+                const slice = credits.slice(
+                  offset,
+                  Math.min(
+                    total,
+                    offset + Math.min(chunkSize, remainingBudget),
+                  ),
+                );
+                const results = new Array<Track | undefined>(slice.length);
+                let cursor = 0;
+                const workerCount = Math.min(4, slice.length);
+                await Promise.all(
+                  Array.from({ length: workerCount }, async () => {
+                    while (cursor < slice.length) {
+                      if (hooks.signal?.aborted || opts?.signal?.aborted)
+                        return;
+                      const idx = cursor++;
+                      results[idx] = await this.resolveCreditTrack(
+                        slice[idx]!,
+                        order,
+                        this.select(),
+                      );
+                    }
+                  }),
+                );
+                if (hooks.signal?.aborted || opts?.signal?.aborted) break;
+                const resolvedBatch: Track[] = [];
+                for (const item of results) {
+                  if (item) {
+                    resolvedBatch.push(item);
+                    loaded++;
+                  } else {
+                    skipped++;
+                  }
+                }
+                if (resolvedBatch.length) {
+                  await hooks.onBatch(this.stamp(resolvedBatch, requester), {
+                    total,
+                    loaded,
+                    skipped,
+                    active: true,
+                  });
+                } else {
+                  hooks.onProgress?.({ total, loaded, skipped, active: true });
+                }
+              }
+              hooks.onProgress?.({ total, loaded, skipped, active: false });
+            },
+    };
+  }
+
   async search(
     raw: string,
     requester: string,
@@ -300,11 +519,7 @@ export class Resolver {
       this.cache.delete(key);
       this.cache.set(key, cached);
       this.onCache?.(true);
-      return cached.tracks.map((t) => ({
-        ...t,
-        id: randomUUID(),
-        requestedBy: requester,
-      }));
+      return this.stamp(cached.tracks, requester);
     }
     this.onCache?.(false);
     let pending = this.pending.get(key);
@@ -325,19 +540,106 @@ export class Resolver {
       if (this.cache.size > 128)
         this.cache.delete(this.cache.keys().next().value!);
     }
-    return tracks.map((t) => ({
-      ...t,
-      id: randomUUID(),
-      requestedBy: requester,
-    }));
+    return this.stamp(tracks, requester);
   }
-  private async load(
-    input: string,
+
+  private dedupeCredits(credits: Credit[]): Credit[] {
+    const seen = new Set<string>();
+    const out: Credit[] = [];
+    for (const c of credits) {
+      const k = c.isrc
+        ? "isrc:" + c.isrc.toUpperCase()
+        : (c.artist + "\0" + c.title).toLowerCase().trim();
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push(c);
+    }
+    return out;
+  }
+
+  private async prepareInput(
+    rawInput: string,
     order: SearchSource[],
+    maxPlaylist = 250,
+    signal?: AbortSignal,
     withinManifest = false,
-  ): Promise<Track[]> {
+  ): Promise<
+    | { tracks: Track[] }
+    | { manifest: string[] }
+    | { credits: Credit[]; nodes: ResolverNode[] }
+  > {
     const nodes = this.select();
     if (!nodes.length) throw new Error("No audio node is ready.");
+
+    let input = rawInput;
+    if (isShortSpotifyUrl(input)) {
+      if (!this.spotify) {
+        throw new Error("Shortened Spotify links require Spotify integration.");
+      }
+      const expanded = await this.spotify.expandShortUrl(input);
+      if (!expanded) {
+        throw new Error("Unable to resolve shortened Spotify link.");
+      }
+      input = expanded.canonicalUrl;
+    }
+
+    const spTarget = parseSpotifyTarget(input);
+    if (spTarget) {
+      if (
+        spTarget.kind === "track" &&
+        nodes.some((n) => n.available.includes("spotify"))
+      ) {
+        try {
+          const direct = await this.resolveRoutes(
+            [{ source: "spotify", identifier: spTarget.canonicalUrl }],
+            nodes,
+          );
+          if (direct.length) return { tracks: direct };
+        } catch {
+          // Fall through to native Spotify API or catalog metadata.
+        }
+      }
+      if (this.spotify?.configured) {
+        try {
+          const credits = await this.spotify.resolve(
+            spTarget,
+            maxPlaylist,
+            undefined,
+            signal,
+          );
+          return { credits: this.dedupeCredits(credits), nodes };
+        } catch (err) {
+          if (
+            spTarget.kind === "playlist" &&
+            err instanceof SpotifyApiError &&
+            err.kind === "restricted" &&
+            nodes.some((n) => n.available.includes("spotify"))
+          ) {
+            try {
+              const direct = await this.resolveRoutes(
+                [{ source: "spotify", identifier: spTarget.canonicalUrl }],
+                nodes,
+              );
+              if (direct.length) return { tracks: direct };
+            } catch {
+              // Fall through to surface accurate restriction message.
+            }
+          }
+          if (err instanceof SpotifyApiError) {
+            if (
+              err.kind === "restricted" ||
+              err.kind === "rate_limit" ||
+              err.kind === "not_found"
+            ) {
+              throw err;
+            }
+          } else {
+            throw err;
+          }
+        }
+      }
+    }
+
     const key = catalogKey(input);
     if (key && "resource" in key) {
       const url = new URL(key.resource);
@@ -347,7 +649,7 @@ export class Resolver {
         : url.hostname === "www.deezer.com"
           ? "deezer"
           : "applemusic";
-      const kind = /^\/(?:[a-z]{2}\/)?(album|playlist)\//.exec(
+      const kind = /^\/(?:[a-z]{2}\/)?(album|playlist|artist)\//.exec(
         url.pathname,
       )?.[1];
       if (nodes.some((n) => n.available.includes(provider))) {
@@ -356,46 +658,31 @@ export class Resolver {
             [{ source: provider, identifier: key.resource }],
             nodes,
           );
-          if (direct.length) return direct;
+          if (direct.length) return { tracks: direct };
         } catch {
           // Fall through to catalog API fallback or explicit restriction error below.
         }
       }
       if (isSpotify && kind) {
         throw new Error(
-          "This Spotify album or playlist is restricted by Spotify's API policy (check SPOTIFY_CLIENT_ID / Extended Quota Mode, or use a track URL or search query).",
+          "This Spotify " +
+            kind +
+            " is restricted by Spotify's API policy (check SPOTIFY_CLIENT_ID / Extended Quota Mode, or use a track URL or search query).",
         );
       }
     }
+
     const credits =
       key && this.catalog ? await this.catalog.lookupMany(key) : undefined;
-    if (key && !credits)
+    if (key && !credits) {
       throw new Error(
         "MusicBrainz catalog metadata is disabled on this deployment.",
       );
-    if (credits && credits.length > 1) {
-      const batch = credits.slice(0, 25);
-      const out = new Array<Track | undefined>(batch.length);
-      let nextIdx = 0;
-      const workerCount = Math.min(4, batch.length);
-      await Promise.all(
-        Array.from({ length: workerCount }, async () => {
-          while (nextIdx < batch.length) {
-            const idx = nextIdx++;
-            const credit = batch[idx]!;
-            const tracks = await this.searchTerm(
-              [credit.artist, credit.title].filter(Boolean).join(" "),
-              order,
-              nodes,
-            );
-            out[idx] = matchCredit(credit, tracks) ?? tracks[0];
-          }
-        }),
-      );
-      return out.filter((t): t is Track => Boolean(t));
     }
-    const credit = credits?.[0];
-    if (credit) input = [credit.artist, credit.title].filter(Boolean).join(" ");
+    if (credits?.length) {
+      return { credits: this.dedupeCredits(credits), nodes };
+    }
+
     const routes: Route[] = [];
     if (/^[a-z][a-z\d+.-]*:/i.test(input) || input.startsWith("//")) {
       const route = providerRoute(input);
@@ -407,13 +694,7 @@ export class Resolver {
         if (/\.(m3u8?|pls)$/i.test(checkedUrl(input).pathname)) {
           if (withinManifest)
             throw new Error("Nested playlists are unsupported.");
-          const result: Track[] = [];
-          for (const entry of await this.media.manifest(input)) {
-            const [first] = await this.load(entry, order, true);
-            if (!first) throw new Error("A playlist item is unavailable.");
-            result.push(first);
-          }
-          return result;
+          return { manifest: await this.media.manifest(input) };
         }
         routes.push({
           source: "local",
@@ -430,12 +711,87 @@ export class Resolver {
           identifier: searchPrefixes[s] + input,
         });
     }
-    return this.resolveRoutes(
-      routes,
-      nodes,
-      credit,
-      credit ? undefined : input,
+    return {
+      tracks: await this.resolveRoutes(routes, nodes, undefined, input),
+    };
+  }
+
+  private async resolveCreditTrack(
+    credit: Credit,
+    order: SearchSource[],
+    nodes: ResolverNode[],
+  ): Promise<Track | undefined> {
+    const term = [credit.artist, credit.title].filter(Boolean).join(" ");
+    const tracks = await this.searchTerm(term, order, nodes);
+    const chosen =
+      matchCredit(credit, tracks) ??
+      rankSearchTracks(term, tracks).find(
+        (t) =>
+          !credit.length || Math.abs(credit.length - t.durationMs) <= 25_000,
+      ) ??
+      tracks[0];
+    if (!chosen) return undefined;
+    return {
+      ...chosen,
+      ...(credit.album && !chosen.album ? { album: credit.album } : {}),
+      ...(typeof credit.explicit === "boolean" && chosen.explicit === undefined
+        ? { explicit: credit.explicit }
+        : {}),
+    };
+  }
+
+  private async load(
+    input: string,
+    order: SearchSource[],
+    withinManifest = false,
+  ): Promise<Track[]> {
+    const prep = await this.prepareInput(
+      input,
+      order,
+      250,
+      undefined,
+      withinManifest,
     );
+    if ("tracks" in prep) return prep.tracks;
+    if ("manifest" in prep) {
+      const result: Track[] = [];
+      for (const entry of prep.manifest) {
+        const [first] = await this.load(entry, order, true);
+        if (!first) throw new Error("A playlist item is unavailable.");
+        result.push(first);
+      }
+      return result;
+    }
+    const credits = prep.credits;
+    if (credits.length > 1) {
+      const batch = credits.slice(0, 25);
+      const out = new Array<Track | undefined>(batch.length);
+      let nextIdx = 0;
+      const workerCount = Math.min(4, batch.length);
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (nextIdx < batch.length) {
+            const idx = nextIdx++;
+            out[idx] = await this.resolveCreditTrack(
+              batch[idx]!,
+              order,
+              prep.nodes,
+            );
+          }
+        }),
+      );
+      return out.filter((t): t is Track => Boolean(t));
+    }
+    const credit = credits[0];
+    if (!credit) return [];
+    const term = [credit.artist, credit.title].filter(Boolean).join(" ");
+    const routes: Route[] = [];
+    for (const s of order)
+      routes.push({
+        source: s === "ytmusic" ? "youtube" : s,
+        identifier: searchPrefixes[s] + term,
+      });
+    return this.resolveRoutes(routes, prep.nodes, credit);
   }
   private async searchTerm(
     term: string,
@@ -455,7 +811,7 @@ export class Resolver {
   private async resolveRoutes(
     routes: Route[],
     nodes: ResolverNode[],
-    credit?: { title: string; artist: string; length?: number; isrc?: string },
+    credit?: Credit,
     searchQuery?: string,
   ): Promise<Track[]> {
     let attempted = false;
@@ -490,8 +846,30 @@ export class Resolver {
         if (found.length) {
           const tracks = found.map((t) => normalize(t, "", route.source));
           if (credit) {
-            const match = matchCredit(credit, tracks);
-            if (match) return [match];
+            const match =
+              matchCredit(credit, tracks) ??
+              rankSearchTracks(
+                [credit.artist, credit.title].filter(Boolean).join(" "),
+                tracks,
+              ).find(
+                (t) =>
+                  !credit.length ||
+                  Math.abs(credit.length - t.durationMs) <= 15_000,
+              );
+            if (match) {
+              return [
+                {
+                  ...match,
+                  ...(credit.album && !match.album
+                    ? { album: credit.album }
+                    : {}),
+                  ...(typeof credit.explicit === "boolean" &&
+                  match.explicit === undefined
+                    ? { explicit: credit.explicit }
+                    : {}),
+                },
+              ];
+            }
             continue;
           }
           if (response.loadType === LoadType.SEARCH && searchQuery) {

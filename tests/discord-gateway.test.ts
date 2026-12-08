@@ -226,14 +226,14 @@ describe("Discord Gateway, Prefix Commands, Interactions, and Utility Controls",
       "1:05",
     );
     expect((await control.run(guildId, actor, "about")).message).toContain(
-      "Sonata",
+      "Rainfall Music",
     );
     expect((await control.run(guildId, actor, "support")).message).toBe(
       "https://support.example.org",
     );
-    expect((await control.run(guildId, actor, "nodeinfo")).message).toContain(
-      "primary",
-    );
+    const nodeReply = (await control.run(guildId, actor, "nodeinfo")).message;
+    expect(nodeReply).toContain("Audio Engine #1");
+    expect(nodeReply).not.toContain("primary");
     expect(
       (await control.run(guildId, actor, "diagnostics")).message,
     ).toContain("Voice Lounge");

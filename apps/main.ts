@@ -26,12 +26,27 @@ async function main() {
       "password",
       "auth",
       "secret",
+      "clientSecret",
+      "sessionSecret",
+      "access_token",
+      "refresh_token",
+      "*.token",
+      "*.password",
+      "*.auth",
+      "*.secret",
+      "*.clientSecret",
+      "*.sessionSecret",
+      "*.access_token",
+      "*.refresh_token",
+      "*.*.token",
+      "*.*.password",
+      "*.*.secret",
       "req.headers.authorization",
       "req.headers.cookie",
     ],
   });
   const client = createDiscordClient(
-    env.PREFIX_MODE || Boolean(env.PREFIX),
+    env.PREFIX_MODE,
     [env.SHARD_ID],
     env.SHARD_COUNT,
   );
@@ -74,9 +89,10 @@ async function main() {
 
   const sanitizeDetail = (msg: string) =>
     msg
-      .replace(/(https?:\/\/)([^/\s@]+)@/gi, "$1***@")
+      .replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s@]+)@/gi, "$1***@")
+      .replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer ***")
       .replace(
-        /([?&](?:token|auth|password|key|sig|secret)=)[^&\s]+/gi,
+        /([?&\s](?:token|auth|password|passwd|pwd|key|sig|secret|client_secret|access_token|refresh_token)=)[^&\s]+/gi,
         "$1***",
       )
       .slice(0, 240);
@@ -94,6 +110,24 @@ async function main() {
     );
   };
 
+  let restorePending: Promise<void> | undefined;
+  const ensureRestored = async () => {
+    if (booted || !client.isReady() || !audio.nodes().some((n) => n.ready))
+      return;
+    if (!restorePending) {
+      restorePending = platform.restore().then(
+        () => {
+          booted = true;
+        },
+        (e) => {
+          restorePending = undefined;
+          report("audio.restore", e);
+        },
+      );
+    }
+    await restorePending;
+  };
+
   const audio = new AudioGateway(client, {
     nodes: env.nodes,
     searchSources: env.defaults.searchSources as SearchSource[],
@@ -108,18 +142,27 @@ async function main() {
     ...(env.MUSICBRAINZ_CONTACT
       ? { musicBrainzContact: env.MUSICBRAINZ_CONTACT }
       : {}),
+    ...(env.SPOTIFY_CLIENT_ID && env.SPOTIFY_CLIENT_SECRET
+      ? {
+          spotify: {
+            clientId: env.SPOTIFY_CLIENT_ID,
+            clientSecret: env.SPOTIFY_CLIENT_SECRET,
+            redirectUri: env.SPOTIFY_REDIRECT_URI,
+            market: env.SPOTIFY_COUNTRY,
+            cache: {
+              get: (k: string) => cache.key(k),
+              set: (k: string, v: string, ttl: number) => cache.put(k, v, ttl),
+            },
+          },
+        }
+      : {}),
     onEnd: (id, track, reason, detail) =>
       platform.ended(id, track, reason, detail),
     onPosition: (id, ms, track) => platform.checkpoint(id, ms, track),
     onError: (e) => report("audio.connection", e),
     onCache: (hit) => metrics.cache("resolver", hit),
     onReconnect: (kind) => metrics.reconnect(kind),
-    onReady: async () => {
-      if (!booted && client.isReady()) {
-        booted = true;
-        await platform.restore();
-      }
-    },
+    onReady: ensureRestored,
   });
 
   const metrics = monitor(
@@ -140,6 +183,7 @@ async function main() {
       nodes: audio.nodes().filter((n) => n.ready).length,
       voice: client.guilds.cache.filter((g) => !!g.members.me?.voice.channelId)
         .size,
+      queued: platform.queuedTracks(),
     }),
   );
 
@@ -197,9 +241,21 @@ async function main() {
     onError: report,
   });
 
+  const onRejection = (reason: unknown) => report("process.rejection", reason);
+  const onException = (err: unknown) => report("process.exception", err);
+  process.on("unhandledRejection", onRejection);
+  process.on("uncaughtException", onException);
+
   redis.on("error", (e) => report("redis.connection", e));
   client.on(Events.Error, (e) => report("discord.gateway", e));
+  client.once(Events.ClientReady, () => {
+    void ensureRestored();
+  });
   teardown.push(
+    () => {
+      process.off("unhandledRejection", onRejection);
+      process.off("uncaughtException", onException);
+    },
     () => db.$disconnect(),
     () => owner.close(),
     async () => {

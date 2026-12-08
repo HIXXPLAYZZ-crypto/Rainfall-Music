@@ -1,6 +1,6 @@
 # Command Reference
 
-Sonata registers Discord slash commands as the primary interface, and supports per-server prefix commands and per-member no-prefix access via `/prefix` (`PREFIX_MODE=true` default).
+Rainfall Music registers Discord slash commands as the primary interface, and supports per-server prefix commands and per-member no-prefix access via `/prefix` (`PREFIX_MODE=true` default).
 
 ## Music Playback Commands
 
@@ -87,19 +87,21 @@ Sonata registers Discord slash commands as the primary interface, and supports p
 | `/settings`                                                                                                                                                         | View current server music settings                                             |
 | `/prefix view\|set\|mode\|reset\|noprefix`                                                                                                                          | View/change server prefix, toggle prefix mode, and manage per-member no-prefix |
 | `/setup panel\|dj\|channel\|volume\|autoplay\|language\|permissions\|sources\|limits\|filters\|announce\|247\|cooldown\|idle\|threshold\|explicit\|advanced\|reset` | Configure all server-level behaviors                                           |
-| `/help`, `/ping`, `/stats`, `/uptime`, `/invite`, `/support`, `/about`, `/nodeinfo`, `/diagnostics`, `/status`                                                      | Diagnostics, node status, invite link, and help                                |
+| `/help`, `/ping`, `/stats`, `/uptime`, `/invite`, `/support`, `/about`, `/nodeinfo`, `/diagnostics`, `/status`                                                      | Diagnostics, anonymized engine status, invite link, and help                   |
 | `/dev health\|nodes\|cache\|metrics\|reload\|drain\|maintenance\|shutdown`                                                                                          | Operator-only commands restricted to `OWNER_IDS`                               |
+
+> Public `/status`, `/nodeinfo`, and `/stats` commands report anonymized slot availability (`Audio Engine #1`, online/recovering counts, player count, latency) without exposing internal node names, regions, host addresses, or secrets.
 
 ## Prefix Mode & Per-Member No-Prefix Commands
 
-When `PREFIX_MODE=true` (default; requires Discord's `Message Content` intent), each server can use custom text prefixes (`PREFIX`, default `!`), toggle prefix mode on/off, `@mention` the bot, or grant per-member no-prefix access via `/prefix`:
+When `PREFIX_MODE=true` (requires Discord's `Message Content` intent), each server can use custom text prefixes (`PREFIX`, default `!`), toggle prefix mode on/off, `@mention` the bot, or grant per-member no-prefix access via `/prefix`:
 
 - `/prefix view`: Show server prefix, prefix mode status, and your no-prefix status (text alias: `!prefix`).
-- `/prefix set value:<prefix>`: Set server command prefix (`1–10` non-whitespace chars; text: `!prefix set ?`).
+- `/prefix set value:<prefix>`: Set server command prefix (`1–10` non-whitespace chars; cannot start with `/` or contain `@`; text: `!prefix set ?` or `!setprefix ?`).
 - `/prefix mode enabled:<true|false>`: Enable or disable prefix & no-prefix text commands in the server (`!prefix mode off`).
 - `/prefix reset`: Restore the server prefix and mode to deployment defaults (`!prefix reset`).
-- `/prefix noprefix action:<add|remove|toggle|status|list|clear> [member]`: Manage per-member no-prefix access (`!prefix noprefix add @Member`, `!noprefix toggle`, `!noprefix status`).
+- `/prefix noprefix action:<add|remove|toggle|status|list|clear> [member]`: View your own status, or manage self/member access when granted `Manage Server` or explicit `noprefix` role override (`!prefix noprefix add @Member`, `!noprefix status`, `!noprefix toggle`).
 
 Supported text commands and shortcuts (work with server prefix, `@Bot`, or directly without a prefix for enabled members):
 
-- `play` (`p`, optional audio attachment), `playnext` (`pn`), `search`, `radio`, `skip` (`s`), `nowplaying` (`np`), `queue` (`q`, subcommands `view|add|remove|move|swap|jump|clear|shuffle|reverse|deduplicate|undo|history`), `pause`, `resume`, `stop`, `previous` (`prev`), `restart`, `replay`, `volume` (`vol`), `mute`, `unmute`, `join`, `leave` (`dc`), `shuffle`, `clear`, `loop`, `autoplay`, `seek` (`s` or `mm:ss`), `forward`, `rewind`, `lyrics`, `voteskip`, `filters`, `settings`, `prefix`, `noprefix`, `help`, `ping`, `stats`, `uptime`.
+- `play` (`p`, optional audio attachment), `playnext` (`pn`), `search`, `radio`, `skip` (`s`), `nowplaying` (`np`), `queue` (`q`, subcommands `view|add|remove|rm|jump|skipto|move|swap|clear|shuffle|reverse|deduplicate|undo|history`), `pause`, `resume`, `stop`, `previous` (`prev`), `restart`, `replay`, `volume` (`vol`), `mute`, `unmute`, `join`, `leave` (`dc`), `shuffle`, `clear`, `loop`, `autoplay`, `seek` (`seconds`, `mm:ss`, or `hh:mm:ss`), `forward`, `rewind`, `lyrics`, `voteskip`, `filters`, `settings`, `prefix` (`prefix np`), `noprefix`, `setprefix`, `help`, `ping`, `stats`, `uptime`.

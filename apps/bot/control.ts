@@ -129,13 +129,13 @@ export function createControl(
     if (command === "about")
       return {
         message:
-          "Sonata · Self-hosted Discord music player. Run /help to browse commands, or /privacy view for data controls.",
+          "Rainfall Music · High-availability Discord music platform. Run /help to browse commands, or /privacy view for data controls.",
       };
     if (command === "support") {
       return {
         message:
           config.supportUrl ??
-          "Contact the operator who installed Sonata on this server. Use /diagnostics to inspect voice and panel permissions.",
+          "Contact your server administrator or bot operator for Rainfall Music support. Use /diagnostics to inspect voice and panel permissions.",
       };
     }
     if (command === "status" || command === "nodeinfo") {
@@ -143,12 +143,12 @@ export function createControl(
       const available = nodes.filter((n) => n.online && !n.draining).length;
       const details = nodes
         .map(
-          (n) =>
-            n.name +
-            (n.region ? " (" + n.region + ")" : "") +
+          (n, idx) =>
+            "Audio Engine #" +
+            (idx + 1) +
             " · " +
             (n.circuitOpen
-              ? "circuit-open"
+              ? "recovering"
               : n.online
                 ? n.draining
                   ? "draining"
@@ -165,10 +165,11 @@ export function createControl(
         message:
           "Gateway · " +
           (client.isReady() ? "online" : "connecting") +
-          "\nAudio nodes · " +
+          "\nAudio service · " +
           available +
-          " available of " +
+          " of " +
           nodes.length +
+          " engines ready" +
           (details ? "\n" + details : ""),
       };
     }

@@ -10,7 +10,8 @@ import {
   TextDisplayBuilder,
   ThumbnailBuilder,
 } from "discord.js";
-import { position } from "../../packages/engine/state.js";
+import { position, queueDuration } from "../../packages/engine/state.js";
+import type { ImportProgress } from "../../packages/engine/providers.js";
 import type { Snapshot } from "../../packages/core/contracts.js";
 import { t, type LabelKey } from "./locale.js";
 
@@ -82,6 +83,8 @@ const extra: [string, LabelKey | string][] = [
   ["clear", "Clear queue"],
   ["lyrics", "Lyrics"],
   ["filters", "filters"],
+  ["equalizer", "Equalizer presets"],
+  ["voteskip", "Vote skip"],
   ["favorite", "favorite"],
   ["favorites", "Favorites"],
   ["settings", "settings"],
@@ -130,6 +133,7 @@ export function renderPanel(
     voice: boolean;
     warning?: string;
     disabled?: boolean;
+    importProgress?: ImportProgress;
   },
   now = Date.now(),
   controls = snap.state,
@@ -139,9 +143,10 @@ export function renderPanel(
   const disabled = options.disabled || !s.voiceChannelId;
   const tr = (key: LabelKey) => t(locale, key);
   const val = (yes: boolean) => tr(yes ? "enabled" : "disabled");
+  const statusLabel = track ? tr(s.paused ? "paused" : "playing") : tr("idle");
   const head = track
-    ? "## " +
-      tr(s.paused ? "paused" : "playing") +
+    ? "## Rainfall Music · " +
+      statusLabel +
       "\n**" +
       clean(track.title) +
       "**\n" +
@@ -149,9 +154,9 @@ export function renderPanel(
       " · " +
       clean(track.artist) +
       (track.album ? "\n" + tr("album") + " · " + clean(track.album) : "")
-    : "## " + tr("idle");
+    : "## Rainfall Music · " + statusLabel;
   const container = new ContainerBuilder().setAccentColor(
-    snap.settings.panelColor ?? 0x47cfa2,
+    snap.settings.panelColor ?? 0x1e88e5,
   );
   const text = new TextDisplayBuilder().setContent(
     options.fallback ? "## " + tr("more") : head,
@@ -175,6 +180,28 @@ export function renderPanel(
     track && !track.isStream && !s.paused && track.durationMs > playing
       ? Math.floor((now + (track.durationMs - playing)) / 1000)
       : 0;
+  const upcoming = s.queue.slice(0, 5);
+  const qDur = queueDuration(s.queue);
+  const queueLines = upcoming.length
+    ? upcoming
+        .map(
+          (item, i) =>
+            String(i + 1).padStart(2, "0") +
+            ". " +
+            clean(item.title, 70) +
+            " — " +
+            clean(item.artist, 40) +
+            (item.isStream
+              ? " (LIVE)"
+              : " (" + duration(item.durationMs) + ")"),
+        )
+        .join("\n") +
+      "\nTotal · " +
+      s.queue.length +
+      " queued · " +
+      duration(qDur.totalMs) +
+      (qDur.liveCount ? " (+" + qDur.liveCount + " live)" : "")
+    : tr("empty");
   const details = [
     track &&
       (track.isStream
@@ -229,7 +256,15 @@ export function renderPanel(
             ? "connecting"
             : "disabled",
       ),
-    tr("next") + " · " + (s.queue[0] ? clean(s.queue[0].title) : tr("empty")),
+    "**" + tr("next") + "**\n" + queueLines,
+    options.importProgress?.active &&
+      "⏳ Importing playlist · " +
+        options.importProgress.loaded +
+        "/" +
+        options.importProgress.total +
+        (options.importProgress.skipped
+          ? " (" + options.importProgress.skipped + " skipped)"
+          : ""),
     options.warning && "⚠ " + clean(options.warning, 220),
     options.fallback && "⚠ " + tr("fallback"),
   ]

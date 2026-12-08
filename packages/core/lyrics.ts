@@ -27,16 +27,35 @@ export async function lyrics(
   title: string,
   page: number,
   position: number,
-  config: { endpoint?: string; token?: string; directory?: string },
+  config: {
+    endpoint?: string;
+    token?: string;
+    directory?: string;
+    cache?: {
+      key(key: string): Promise<string | null>;
+      put(key: string, value: string, ttl: number): Promise<void>;
+    };
+  },
 ) {
+  const hash = songKey(artist, title);
+  const cacheKey = "lyrics:" + hash;
   let doc: unknown;
-  if (config.directory) {
+  let fromCache = false;
+  if (config.cache) {
+    try {
+      const cached = await config.cache.key(cacheKey);
+      if (cached) {
+        doc = JSON.parse(cached);
+        fromCache = true;
+      }
+    } catch {
+      doc = undefined;
+    }
+  }
+  if (!doc && config.directory) {
     try {
       doc = JSON.parse(
-        await readFile(
-          path.join(config.directory, songKey(artist, title) + ".json"),
-          "utf8",
-        ),
+        await readFile(path.join(config.directory, hash + ".json"), "utf8"),
       );
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
@@ -65,13 +84,15 @@ export async function lyrics(
       throw new PublicError("Lyrics provider is unavailable.");
   }
   const match = song.safeParse(doc);
-  if (
-    !match.success ||
-    songKey(match.data.artist, match.data.title) !== songKey(artist, title)
-  ) {
+  if (!match.success || songKey(match.data.artist, match.data.title) !== hash) {
     throw new PublicError(
       "No authorized lyrics are available for this recording.",
     );
+  }
+  if (!fromCache && config.cache) {
+    await config.cache
+      .put(cacheKey, JSON.stringify(match.data), 3600)
+      .catch(() => {});
   }
   const item = match.data;
   const lines = item.lines?.map((x) => x.text) ?? item.text?.split("\n");

@@ -103,16 +103,28 @@ describe("Discord application command payloads", () => {
 });
 describe("Components V2 render and freshness", () => {
   it("serializes using Discord's builders and stays within message limits", () => {
+    const snapWithQueue = song();
+    snapWithQueue.state.queue = [
+      { ...track, id: "q1", title: "Next Song" },
+      { ...track, id: "q2", title: "Second Song" },
+    ];
     const panel = renderPanel(
-      song(),
+      snapWithQueue,
       "en",
-      { fallback: false, voice: true },
+      {
+        fallback: false,
+        voice: true,
+        importProgress: { total: 10, loaded: 3, skipped: 0, active: true },
+      },
       60100,
     );
     expect(panel.flags).toBe(MessageFlags.IsComponentsV2);
     const payload = panel.components[0]!.toJSON(),
       raw = JSON.stringify(payload);
     expect(payload.type).toBe(T.Container);
+    expect(raw).toContain("Rainfall Music");
+    expect(raw).toContain("Next Song");
+    expect(raw).toContain("Importing playlist");
     expect(raw).toContain("1:00");
     expect(raw).toContain("2:00");
     expect(raw).toContain("https://example.com/art.png");
@@ -407,5 +419,26 @@ describe("Discord access and acknowledgement", () => {
       }),
     );
     h.stop();
+  });
+  it("skips redundant scheduled edits when panel content hash is unchanged while allowing explicit refresh", async () => {
+    vi.useFakeTimers();
+    const h = panelHarness();
+    h.s.state.paused = true;
+    try {
+      await h.manager.refresh(guildId);
+      const m = h.all.get("1")!;
+      expect(h.vc.send).toHaveBeenCalledOnce();
+      expect(m.edit).not.toHaveBeenCalled();
+
+      h.manager.schedule(guildId, 0);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(m.edit).not.toHaveBeenCalled();
+
+      await h.manager.refresh(guildId);
+      expect(m.edit).toHaveBeenCalledOnce();
+    } finally {
+      h.manager.stop();
+      vi.useRealTimers();
+    }
   });
 });

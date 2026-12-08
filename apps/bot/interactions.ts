@@ -17,7 +17,8 @@ import {
   type ModalSubmitInteraction,
   type StringSelectMenuInteraction,
 } from "discord.js";
-import { FILTER_NAMES } from "../../packages/engine/filters.js";
+import { EQ_PRESETS, FILTER_NAMES } from "../../packages/engine/filters.js";
+import { PlayerError } from "../../packages/engine/state.js";
 import {
   PublicError,
   type Args,
@@ -139,8 +140,11 @@ function panelCommand(
       return { command: "queue move", args: values };
     case "filterapply":
       return { command: "filter set", args: values };
+    case "eqapply":
+      return { command: "equalizer", args: { preset: values.preset } };
     case "filterreset":
       return { command: "filter reset", args: {} };
+    case "voteskip":
     case "favorite":
     case "favorites":
     case "settings":
@@ -308,12 +312,61 @@ export function createInteractions(
         ];
       }
     }
+    if (["favorites", "queue history", "history", "lyrics"].includes(command)) {
+      const rows = Array.isArray(result.data) ? result.data : [];
+      const page = Math.max(1, Number(args.page ?? 1));
+      const snap = await platform.read(i.guildId);
+      const key = command === "queue history" ? "qhistory" : command;
+      const hasMore =
+        command === "lyrics"
+          ? /\s·\s(\d+)\/(\d+)$/.test(result.message) &&
+            (() => {
+              const m = /(\d+)\/(\d+)$/.exec(result.message);
+              return m ? Number(m[1]) < Number(m[2]) : false;
+            })()
+          : command === "history"
+            ? rows.length >= 25
+            : rows.length >= (command === "favorites" ? 20 : 10);
+      const curPage =
+        command === "lyrics"
+          ? (() => {
+              const m = /(\d+)\/(\d+)$/.exec(result.message);
+              return m ? Number(m[1]) : page;
+            })()
+          : page;
+      if (curPage > 1 || hasMore) {
+        payload.components = [
+          new ActionRowBuilder<ButtonBuilder>().addComponents(
+            new ButtonBuilder()
+              .setStyle(ButtonStyle.Secondary)
+              .setLabel("Previous page")
+              .setCustomId(
+                "pagesv:" +
+                  key +
+                  ":" +
+                  snap.revision +
+                  ":" +
+                  Math.max(1, curPage - 1),
+              )
+              .setDisabled(curPage <= 1),
+            new ButtonBuilder()
+              .setStyle(ButtonStyle.Secondary)
+              .setLabel("Next page")
+              .setCustomId(
+                "pagesv:" + key + ":" + snap.revision + ":" + (curPage + 1),
+              )
+              .setDisabled(!hasMore),
+          ),
+        ];
+      }
+    }
     if (
       [
         "play",
         "playnext",
         "join",
         "queue add",
+        "queue import",
         "radio",
         "playlist play",
         "queue load",
@@ -408,6 +461,16 @@ export function createInteractions(
         throw new PublicError(t(locale, "stale"));
       command = "queue view";
       args = { page: Number(page) };
+    } else if (
+      i.isButton() &&
+      /^pagesv:(qhistory|favorites|history|lyrics):\d+:\d+$/.test(i.customId)
+    ) {
+      const [, kind, rev, page] = i.customId.split(":");
+      const snap = await platform.read(i.guildId);
+      if (snap.revision !== Number(rev))
+        throw new PublicError(t(locale, "stale"));
+      command = kind === "qhistory" ? "queue history" : kind!;
+      args = { page: Number(page) };
     } else {
       if (!parsed || !selected) throw new PublicError(t(locale, "stale"));
       const [snap, ref] = await Promise.all([
@@ -435,13 +498,47 @@ export function createInteractions(
           .setPlaceholder(t(locale, "filters"))
           .setMinValues(1)
           .setMaxValues(Math.min(5, FILTER_NAMES.length))
-          .setOptions(FILTER_NAMES.map((value) => ({ label: value, value })));
+          .setOptions(
+            FILTER_NAMES.map((value) => ({
+              label: value,
+              value,
+              default: snap.state.filters.includes(value),
+            })),
+          );
         const reset = new ButtonBuilder()
           .setCustomId(panelId(parsed.revision, "filterreset") + ":" + origin)
           .setStyle(ButtonStyle.Secondary)
           .setLabel("Reset filters");
         await i.editReply({
           content: t(locale, "filters"),
+          components: [
+            new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(
+              select,
+            ),
+            new ActionRowBuilder<ButtonBuilder>().addComponents(reset),
+          ],
+        });
+        return;
+      }
+      if (selected === "equalizer") {
+        const id = panelId(parsed.revision, "eqapply") + ":" + origin;
+        const select = new StringSelectMenuBuilder()
+          .setCustomId(id)
+          .setPlaceholder("Choose an equalizer preset")
+          .setMinValues(1)
+          .setMaxValues(1)
+          .setOptions(
+            Object.keys(EQ_PRESETS).map((preset) => ({
+              label: preset.charAt(0).toUpperCase() + preset.slice(1),
+              value: preset,
+            })),
+          );
+        const reset = new ButtonBuilder()
+          .setCustomId(panelId(parsed.revision, "filterreset") + ":" + origin)
+          .setStyle(ButtonStyle.Secondary)
+          .setLabel("Reset audio settings");
+        await i.editReply({
+          content: "Equalizer presets",
           components: [
             new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(
               select,
@@ -460,6 +557,8 @@ export function createInteractions(
         }
       } else if (selected === "filterapply" && i.isStringSelectMenu())
         args.preset = i.values.join(",");
+      else if (selected === "eqapply" && i.isStringSelectMenu())
+        args.preset = i.values[0]!;
       ({ command, args } = panelCommand(selected, snap, args));
       args.expectedRevision = parsed.revision;
     }
@@ -512,7 +611,13 @@ export function createInteractions(
       try {
         await run(interaction);
       } catch (e) {
-        if (!(e instanceof PublicError)) log("discord.interaction", e);
+        const userVisible =
+          e instanceof PublicError || e instanceof PlayerError;
+        let ref: string | undefined;
+        if (!userVisible) {
+          ref = randomBytes(4).toString("hex");
+          log("discord.interaction#" + ref, e);
+        }
         let preference: string | null = null;
         try {
           preference =
@@ -525,10 +630,9 @@ export function createInteractions(
           interaction.locale,
           config.defaultLanguage,
         );
-        const content =
-          e instanceof PublicError
-            ? publicError(e.message, locale).slice(0, 1800)
-            : t(locale, "failed");
+        const content = userVisible
+          ? publicError(e.message, locale).slice(0, 1800)
+          : t(locale, "failed") + (ref ? " (ref: " + ref + ")" : "");
         const msg = { content, allowedMentions: { parse: [] as never[] } };
         if (interaction.deferred || interaction.replied)
           await interaction.editReply(msg);

@@ -1,4 +1,4 @@
-import type { PlayerState } from "../engine/index.js";
+import type { ImportProgress, PlayerState } from "../engine/index.js";
 export type Args = Record<string, string | number | boolean>;
 export interface Actor {
   id: string;
@@ -86,6 +86,7 @@ export class PublicError extends Error {}
 export interface Platform {
   userLocale?(id: string): Promise<string | null>;
   warning?(guildId: string): string | null;
+  importProgress?(guildId: string): ImportProgress | null;
   read(guildId: string): Promise<Snapshot>;
   execute(
     guildId: string,

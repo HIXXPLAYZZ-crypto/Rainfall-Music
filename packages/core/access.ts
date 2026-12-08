@@ -109,56 +109,54 @@ export function authorize(
     throw new PublicError("Join the player's current voice channel.");
   }
   const group: Permission =
-    command === "playnext"
-      ? "queue"
-      : command === "skip"
-        ? "skip"
-        : command === "move" || command === "leave"
-          ? "move"
-          : command === "stop"
-            ? "stop"
-            : [
-                  "pause",
-                  "resume",
-                  "seek",
-                  "forward",
-                  "rewind",
-                  "previous",
-                  "restart",
-                  "replay",
-                ].includes(command)
-              ? "pause"
-              : ["mute", "unmute", "volume", "fade"].includes(command)
-                ? "volume"
-                : command.startsWith("filter") ||
-                    [
-                      "pitch",
-                      "speed",
-                      "rate",
-                      "equalizer",
-                      "bassboost",
-                      "nightcore",
-                      "vaporwave",
-                      "karaoke",
-                      "8d",
-                      "normalize",
+    command === "skip"
+      ? "skip"
+      : command === "move" || command === "leave"
+        ? "move"
+        : command === "stop"
+          ? "stop"
+          : [
+                "pause",
+                "resume",
+                "seek",
+                "forward",
+                "rewind",
+                "previous",
+                "restart",
+                "replay",
+              ].includes(command)
+            ? "pause"
+            : ["mute", "unmute", "volume", "fade"].includes(command)
+              ? "volume"
+              : command.startsWith("filter") ||
+                  [
+                    "pitch",
+                    "speed",
+                    "rate",
+                    "equalizer",
+                    "bassboost",
+                    "nightcore",
+                    "vaporwave",
+                    "karaoke",
+                    "8d",
+                    "normalize",
+                  ].includes(command)
+                ? "filters"
+                : [
+                      "play",
+                      "playnext",
+                      "join",
+                      "voteskip",
+                      "autoplay",
+                      "loop",
+                      "fairqueue",
+                      "crossfade",
+                      "radio",
+                      "queue add",
+                      "playlist play",
                     ].includes(command)
-                  ? "filters"
-                  : [
-                        "play",
-                        "playnext",
-                        "join",
-                        "voteskip",
-                        "autoplay",
-                        "loop",
-                        "fairqueue",
-                        "crossfade",
-                        "radio",
-                        "queue add",
-                        "playlist play",
-                      ].includes(command)
-                    ? "play"
-                    : "queue";
+                  ? "play"
+                  : "queue";
   const requester = state.current?.requestedBy === actor.id;
   const open =
     !s.djOnly &&

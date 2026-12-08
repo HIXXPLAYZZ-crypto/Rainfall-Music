@@ -4,10 +4,13 @@ import {
   transition,
   position,
   queueDuration,
+  SpotifyApiError,
   type Action,
+  type ImportProgress,
   type PlayerState,
+  type ProgressiveSearchResult,
   type Track,
-} from "../engine/state.js";
+} from "../engine/index.js";
 import { EQ_PRESETS, FILTER_NAMES } from "../engine/filters.js";
 import { actions } from "./actions.js";
 import { authorize } from "./access.js";
@@ -56,6 +59,15 @@ export interface Audio {
     requester: string,
     sources?: string[],
   ): Promise<Track[]>;
+  searchProgressive?(
+    query: string,
+    requester: string,
+    opts?: {
+      sources?: string[];
+      maxPlaylist?: number;
+      signal?: AbortSignal;
+    },
+  ): Promise<ProgressiveSearchResult>;
   recommend(
     s: PlayerState,
     user: string,
@@ -153,6 +165,11 @@ export class MusicPlatform implements Platform {
     string,
     ReturnType<typeof setInterval>
   >();
+  private readonly importGenerations = new Map<string, number>();
+  private readonly activeImports = new Map<
+    string,
+    { controller: AbortController; progress: ImportProgress }
+  >();
   private readonly retryTimer: ReturnType<typeof setInterval>;
   private closed = false;
 
@@ -197,6 +214,17 @@ export class MusicPlatform implements Platform {
   warning(id: string) {
     return this.warnings.get(id) ?? null;
   }
+  importProgress(id: string): ImportProgress | null {
+    return this.activeImports.get(id)?.progress ?? null;
+  }
+  private cancelImport(id: string) {
+    this.importGenerations.set(id, (this.importGenerations.get(id) ?? 0) + 1);
+    const active = this.activeImports.get(id);
+    if (active) {
+      active.controller.abort();
+      this.activeImports.delete(id);
+    }
+  }
   async getPanel(id: string): Promise<PanelRef | null> {
     const now = Date.now();
     const cached = this.panels.get(id);
@@ -228,6 +256,14 @@ export class MusicPlatform implements Platform {
     return (await this.store.activeGuilds()).filter((id) =>
       this.hooks.owns(id),
     );
+  }
+  queuedTracks() {
+    let count = 0;
+    for (const entry of this.snapshots.values()) {
+      if (entry.value.state.voiceChannelId || entry.value.state.current)
+        count += entry.value.state.queue.length;
+    }
+    return count;
   }
   nodes(): NodeView[] {
     return this.audio.nodes().map((x) => ({
@@ -509,11 +545,18 @@ export class MusicPlatform implements Platform {
           revision: result.revision,
         });
         if (reason === "failed") {
+          const safe = detail
+            ?.replace(/\bhttps?:\/\/\S+/gi, "[link]")
+            .replace(/\bon\s+[A-Za-z0-9._-]+(?:\s*\([^)]*\))?\.?/gi, "")
+            .replace(/\s+/g, " ")
+            .trim()
+            .slice(0, 120);
           this.warnings.set(
             id,
-            detail
-              ? "Playback failed: " + detail
-              : "Playback failed on the audio node.",
+            safe &&
+              !/(exception|stack|at\s+\w+\.|ECONN|ERR_|:\d{2,5})/i.test(safe)
+              ? "Playback failed: " + safe
+              : "This track is unavailable. Advancing to the next track.",
           );
         } else {
           this.warnings.delete(id);
@@ -563,6 +606,7 @@ export class MusicPlatform implements Platform {
   }
 
   voiceGone(id: string, old: string) {
+    this.cancelImport(id);
     return this.voiceChange(id, old, { type: "leave" });
   }
   voiceMoved(id: string, old: string, next: string) {
@@ -570,6 +614,7 @@ export class MusicPlatform implements Platform {
   }
 
   async removeGuild(id: string) {
+    this.cancelImport(id);
     await this.serial(id, async () => {
       const { state } = await this.read(id);
       if (state.voiceChannelId)
@@ -594,7 +639,9 @@ export class MusicPlatform implements Platform {
     const cacheTerm = cacheable ? query.toLowerCase() : query;
     const key = this.cache.searchKey(cacheTerm, s.searchSources);
     let tracks: Track[];
-    const found = cacheable ? await this.cache.key(key) : null;
+    const found = cacheable
+      ? await this.cache.key(key).catch(() => null)
+      : null;
     if (found) {
       this.hooks.cacheHit?.("redis", true);
       tracks = JSON.parse(found) as Track[];
@@ -604,13 +651,17 @@ export class MusicPlatform implements Platform {
       tracks = await this.audio.search(query, actor, s.searchSources);
       this.hooks.metric?.("search", (performance.now() - start) / 1000);
       if (cacheable && tracks.length) {
-        await this.cache.put(
-          key,
-          JSON.stringify(
-            tracks.slice(0, 25).map((t) => ({ ...t, requestedBy: "", id: "" })),
-          ),
-          300,
-        );
+        await this.cache
+          .put(
+            key,
+            JSON.stringify(
+              tracks
+                .slice(0, 25)
+                .map((t) => ({ ...t, requestedBy: "", id: "" })),
+            ),
+            300,
+          )
+          .catch(() => {});
       }
     }
     return tracks
@@ -618,7 +669,15 @@ export class MusicPlatform implements Platform {
       .map((t) => ({ ...t, requestedBy: actor, id: randomUUID() }));
   }
 
-  private async resolve(cmd: string, a: Args, user: string, s: Settings) {
+  private async resolve(
+    cmd: string,
+    a: Args,
+    user: string,
+    s: Settings,
+  ): Promise<{
+    tracks: Track[];
+    progressive?: ProgressiveSearchResult;
+  }> {
     if (cmd === "playlist import" || cmd === "queue import") {
       let lines = str(a, "urls", 32000)
         .split(/\r?\n/)
@@ -648,7 +707,7 @@ export class MusicPlatform implements Platform {
         if (out.length > Math.min(s.maxQueue, s.maxPlaylist))
           throw new PublicError("Import exceeds server limits.");
       }
-      return out;
+      return { tracks: out };
     }
     if (
       ![
@@ -660,12 +719,34 @@ export class MusicPlatform implements Platform {
         "playnext",
       ].includes(cmd)
     )
-      return [];
+      return { tracks: [] };
     const query = str(a, "query", 2048);
+    if (
+      ["play", "queue add", "radio"].includes(cmd) &&
+      this.audio.searchProgressive &&
+      (URL.canParse(query) || /^spotify:/i.test(query.trim()))
+    ) {
+      const progressive = await this.audio.searchProgressive(query, user, {
+        sources: s.searchSources,
+        maxPlaylist: s.maxPlaylist,
+      });
+      const initial = progressive.initial.filter(
+        (t) => s.allowExplicit || t.explicit === false,
+      );
+      return {
+        tracks: initial,
+        progressive: progressive.continueLoading ? progressive : undefined,
+      };
+    }
     const tracks = await this.lookup(query, user, s);
-    return cmd === "search" || URL.canParse(query)
-      ? tracks
-      : tracks.slice(0, 1);
+    return {
+      tracks:
+        cmd === "search" ||
+        URL.canParse(query) ||
+        /^spotify:/i.test(query.trim())
+          ? tracks
+          : tracks.slice(0, 1),
+    };
   }
 
   private view(cmd: string, a: Args, snap: Snapshot, actorId?: string): Result {
@@ -741,16 +822,17 @@ export class MusicPlatform implements Platform {
           n.filter((x) => x.online && !x.draining).length +
           " of " +
           n.length +
-          " audio nodes online." +
+          " audio engines online." +
           (n.length
             ? "\n" +
               n
                 .map(
-                  (x) =>
-                    x.name +
+                  (x, idx) =>
+                    "Engine #" +
+                    (idx + 1) +
                     " · " +
                     (x.circuitOpen
-                      ? "circuit-open"
+                      ? "recovering"
                       : x.online
                         ? x.draining
                           ? "draining"
@@ -758,13 +840,18 @@ export class MusicPlatform implements Platform {
                         : "offline") +
                     " · " +
                     x.players +
-                    " players · " +
+                    " active · " +
                     (x.latencyMs ?? 0) +
                     " ms",
                 )
                 .join("\n")
             : ""),
-        data: n,
+        data: n.map((x, idx) => ({
+          slot: idx + 1,
+          online: x.online && !x.circuitOpen,
+          players: x.players,
+          latencyMs: x.latencyMs,
+        })),
       };
     }
     if (cmd === "nowplaying") {
@@ -981,15 +1068,18 @@ export class MusicPlatform implements Platform {
         );
       if (cmd === "lyrics") {
         const t = snap.state.current;
-        const query = a.artist !== undefined || a.title !== undefined;
-        if (!t && !query)
+        const hasArtist = a.artist !== undefined;
+        const hasTitle = a.title !== undefined;
+        const artist = hasArtist ? str(a, "artist", 500) : t?.artist;
+        const title = hasTitle ? str(a, "title", 500) : t?.title;
+        if (!artist || !title)
           throw new PublicError("Start a track or supply artist and title.");
         const res = await lyrics(
-          query ? str(a, "artist", 500) : t!.artist,
-          query ? str(a, "title", 500) : t!.title,
-          Number(a.page ?? 0),
-          query ? 0 : position(snap.state),
-          this.hooks.lyrics,
+          artist,
+          title,
+          num({ ...a, page: a.page ?? 0 }, "page", 0, 1000),
+          hasArtist || hasTitle ? 0 : position(snap.state),
+          { ...this.hooks.lyrics, cache: this.cache },
         );
         ok = true;
         return res;
@@ -1022,10 +1112,14 @@ export class MusicPlatform implements Platform {
         return { message: t.title + " — " + t.artist, data: [publicTrack(t)] };
       }
       let tracks: Track[];
+      let progressive: ProgressiveSearchResult | undefined;
       try {
-        tracks = await this.resolve(cmd, a, actor.id, snap.settings);
+        const resolved = await this.resolve(cmd, a, actor.id, snap.settings);
+        tracks = resolved.tracks;
+        progressive = resolved.progressive;
       } catch (e) {
         if (e instanceof PublicError) throw e;
+        if (e instanceof SpotifyApiError) throw new PublicError(e.message);
         this.hooks.log("provider.resolve", e);
         throw new PublicError(
           "This source could not resolve the request. Check its availability, file format and server source settings.",
@@ -1165,17 +1259,25 @@ export class MusicPlatform implements Platform {
             } else {
               ops = actions(cmd, a, before, actor, selected);
             }
+            if (["stop", "clear", "leave"].includes(cmd)) {
+              this.cancelImport(id);
+            }
             let next = before;
             for (const op of ops) next = transition(next, op, Date.now(), s);
             if (selected.length && reply.message === "Player updated.") {
               reply = {
-                message:
-                  "Added " +
-                  selected.length +
-                  " track" +
-                  (selected.length === 1 ? "" : "s") +
-                  ". " +
-                  selected[0].title,
+                message: progressive?.totalExpected
+                  ? "Playing " +
+                    selected[0].title +
+                    " — importing " +
+                    progressive.totalExpected +
+                    " tracks in the background."
+                  : "Added " +
+                    selected.length +
+                    " track" +
+                    (selected.length === 1 ? "" : "s") +
+                    ". " +
+                    selected[0].title,
               };
             }
             await this.account(tx, id, before, next);
@@ -1237,6 +1339,105 @@ export class MusicPlatform implements Platform {
             this.warnings.delete(id);
           }
           await this.apply(id, committed.next, committed.before);
+          if (progressive?.continueLoading && committed.next.voiceChannelId) {
+            this.cancelImport(id);
+            const gen = this.importGenerations.get(id) ?? 1;
+            const controller = new AbortController();
+            const expectedVoice = committed.next.voiceChannelId;
+            const total = progressive.totalExpected ?? 1;
+            const entry = {
+              controller,
+              progress: { total, loaded: 1, skipped: 0, active: true },
+            };
+            this.activeImports.set(id, entry);
+            const maxQueue = Math.min(
+              committed.settings?.maxQueue ?? snap.settings.maxQueue,
+              committed.settings?.maxPlaylist ?? snap.settings.maxPlaylist,
+            );
+            void progressive
+              .continueLoading({
+                maxQueue,
+                signal: controller.signal,
+                onProgress: (prog) => {
+                  if (this.importGenerations.get(id) !== gen) return;
+                  if (prog.active) entry.progress = prog;
+                  else this.activeImports.delete(id);
+                  this.changes.emit("change", id);
+                },
+                onBatch: async (batch, prog) => {
+                  if (
+                    this.closed ||
+                    controller.signal.aborted ||
+                    this.importGenerations.get(id) !== gen
+                  )
+                    return;
+                  entry.progress = prog;
+                  await this.serial(id, async () => {
+                    if (
+                      this.closed ||
+                      controller.signal.aborted ||
+                      this.importGenerations.get(id) !== gen
+                    )
+                      return;
+                    const res = await this.store.transaction(id, async (tx) => {
+                      const cur = await this.store.read(id, tx);
+                      if (
+                        cur.state.voiceChannelId !== expectedVoice ||
+                        controller.signal.aborted ||
+                        this.importGenerations.get(id) !== gen
+                      )
+                        return;
+                      const eligible = batch.filter(
+                        (t) =>
+                          cur.settings.allowExplicit || t.explicit === false,
+                      );
+                      const room = Math.max(
+                        0,
+                        cur.settings.maxQueue - cur.state.queue.length,
+                      );
+                      const toAdd = eligible.slice(0, room);
+                      if (!toAdd.length) return;
+                      const updated = transition(
+                        cur.state,
+                        { type: "add", tracks: toAdd },
+                        Date.now(),
+                        cur.settings,
+                      );
+                      const rev = await this.store.persist(tx, id, updated);
+                      return {
+                        before: cur.state,
+                        next: updated,
+                        settings: cur.settings,
+                        revision: rev ?? cur.revision + 1,
+                      };
+                    });
+                    if (res) {
+                      this.cacheSnapshot(id, {
+                        state: res.next,
+                        settings: res.settings,
+                        revision: res.revision,
+                      });
+                      await this.apply(id, res.next, res.before);
+                    }
+                  });
+                },
+              })
+              .catch((e) => {
+                if (this.importGenerations.get(id) === gen) {
+                  this.activeImports.delete(id);
+                  this.changes.emit("change", id);
+                }
+                if (!controller.signal.aborted) {
+                  this.hooks.log("playlist.progressive", e);
+                }
+              })
+              .finally(() => {
+                if (this.importGenerations.get(id) === gen) {
+                  this.activeImports.delete(id);
+                  this.changes.emit("change", id);
+                }
+              });
+          }
         }
         return committed.reply;
       });
@@ -1409,6 +1610,7 @@ export class MusicPlatform implements Platform {
 
   async close() {
     this.closed = true;
+    for (const id of [...this.activeImports.keys()]) this.cancelImport(id);
     clearInterval(this.retryTimer);
     for (const id of this.fades.keys()) this.cancelFade(id);
     for (const id of this.crossfadeActive.keys()) this.cancelCrossfade(id);

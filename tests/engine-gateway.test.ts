@@ -662,5 +662,22 @@ describe("AudioGateway node management, failover, circuit breaker, and voice syn
       "failed",
       "Stream blocked on primary",
     );
+
+    // Track-level loadFailed must not trip circuit breaker on a healthy node
+    for (let i = 0; i < 4; i++) {
+      player.emit("end", {
+        reason: "loadFailed",
+        track: {
+          encoded: "enc",
+          info: {},
+          pluginInfo: {},
+          userData: { requestId: `track-err-${i}` },
+        },
+      });
+    }
+    await vi.advanceTimersByTimeAsync(10);
+    expect(gateway.nodes().find((n) => n.name === "n2")?.circuitOpen).toBe(
+      false,
+    );
   });
 });

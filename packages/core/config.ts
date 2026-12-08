@@ -23,6 +23,11 @@ const optionalUrl = (protocol: RegExp) =>
     (v) => (typeof v === "string" && !v.trim() ? undefined : v),
     z.url({ protocol }).optional(),
   );
+const optionalText = () =>
+  z.preprocess(
+    (v) => (typeof v === "string" && v.trim() ? v.trim() : undefined),
+    z.string().min(1).max(256).optional(),
+  );
 const schema = z.object({
   DISCORD_TOKEN: z.string().min(20),
   DISCORD_APPLICATION_ID: z.string().regex(/^\d{16,22}$/),
@@ -74,6 +79,17 @@ const schema = z.object({
   ALLOW_LAVALINK_HTTP: envBool,
   RETENTION_DAYS: integer(1, 730, 90),
   MUSICBRAINZ_CONTACT: z.string().max(180).optional(),
+  SPOTIFY_CLIENT_ID: optionalText(),
+  SPOTIFY_CLIENT_SECRET: optionalText(),
+  SPOTIFY_REDIRECT_URI: optionalUrl(/^https?$/),
+  SPOTIFY_COUNTRY: z.preprocess(
+    (v) =>
+      typeof v === "string" && v.trim() ? v.trim().toUpperCase() : undefined,
+    z
+      .string()
+      .regex(/^[A-Z]{2}$/)
+      .default("IN"),
+  ),
   LYRICS_DIRECTORY: z.string().optional(),
   LYRICS_ENDPOINT: z.url({ protocol: /^https$/ }).optional(),
   LYRICS_TOKEN: z.string().optional(),
@@ -103,6 +119,13 @@ export function configFrom(raw: NodeJS.ProcessEnv) {
   }
   if (e.SHARD_COUNT > 1 && !e.REDIS_URL) {
     throw Error("Multi-shard deployments require REDIS_URL.");
+  }
+  if (
+    e.SPOTIFY_REDIRECT_URI &&
+    e.NODE_ENV === "production" &&
+    !e.SPOTIFY_REDIRECT_URI.startsWith("https://")
+  ) {
+    throw Error("SPOTIFY_REDIRECT_URI must use HTTPS in production.");
   }
   if (
     e.DASHBOARD_ENABLED &&

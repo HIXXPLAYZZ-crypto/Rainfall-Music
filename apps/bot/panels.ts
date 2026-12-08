@@ -55,6 +55,7 @@ export class Panels {
   private jobs = new Map<string, Job>();
   private timers = new Map<string, Clock>();
   private refs = new Map<string, PanelRef>();
+  private hashes = new Map<string, string>();
   private closed = false;
   constructor(
     private readonly client: Client,
@@ -79,11 +80,13 @@ export class Panels {
     const wait = Math.max(delay, job.last + 1500 - Date.now(), 0);
     job.alarm = setTimeout(() => {
       job.alarm = undefined;
-      void this.refresh(guildId).catch((e) => this.log("panel.refresh", e));
+      void this.refresh(guildId, false).catch((e) =>
+        this.log("panel.refresh", e),
+      );
     }, wait);
     job.alarm.unref();
   }
-  async refresh(guildId: string): Promise<void> {
+  async refresh(guildId: string, force = true): Promise<void> {
     if (this.closed || !this.client.guilds.cache.has(guildId)) return;
     const job = this.jobs.get(guildId) ?? {
       dirty: false,
@@ -99,7 +102,7 @@ export class Panels {
     job.alarm = undefined;
     job.dirty = false;
     let next = 0;
-    job.running = this.sync(guildId)
+    job.running = this.sync(guildId, force)
       .then((wait) => {
         next = wait;
         job.failures = 0;
@@ -118,7 +121,10 @@ export class Panels {
   }
   async deleted(guildId: string, id: string) {
     // The cached reference is populated on startup. Avoid reads for unrelated chat deletions.
-    if (this.isCurrent(guildId, id)) this.schedule(guildId);
+    if (this.isCurrent(guildId, id)) {
+      this.hashes.delete(guildId);
+      this.schedule(guildId);
+    }
   }
   private reconcileTimeout(guild: Guild, snap: Snapshot) {
     const state = snap.state,
@@ -169,7 +175,7 @@ export class Panels {
     timer.unref();
     this.timers.set(guild.id, { timer, due: Date.now() + timeout * 1000, key });
   }
-  private async sync(guildId: string) {
+  private async sync(guildId: string, force = false): Promise<number> {
     const guild = this.client.guilds.cache.get(guildId);
     if (!guild?.available) return 0;
     const [snap, old] = await Promise.all([
@@ -209,19 +215,32 @@ export class Panels {
           state.voiceChannelId && botVoice?.channelId === state.voiceChannelId,
         ),
         warning: warnings,
+        importProgress: this.platform.importProgress?.(guildId) ?? undefined,
       },
       Date.now(),
       state,
     );
+    const payloadHash = createHash("sha256")
+      .update(
+        JSON.stringify(
+          payload.components.map((component) => component.toJSON()),
+        ),
+      )
+      .digest("hex");
     let message =
       old?.channelId === target.id ? await existing(target, old) : null;
     if (message && message.author.id !== this.client.user?.id) message = null;
     if (message) {
-      try {
-        await message.edit(payload);
-      } catch (e) {
-        if (code(e) === 10008) message = null;
-        else throw e;
+      if (force || this.hashes.get(guildId) !== payloadHash) {
+        try {
+          await message.edit(payload);
+          this.hashes.set(guildId, payloadHash);
+        } catch (e) {
+          if (code(e) === 10008) {
+            message = null;
+            this.hashes.delete(guildId);
+          } else throw e;
+        }
       }
     }
     if (!message && state.voiceChannelId) {
@@ -231,6 +250,7 @@ export class Panels {
         .digest("hex")
         .slice(0, 24);
       message = await target.send({ ...payload, nonce, enforceNonce: true });
+      this.hashes.set(guildId, payloadHash);
       const ref = { channelId: target.id, messageId: message.id };
       await this.platform.setPanel(guildId, ref);
       this.refs.set(guildId, ref);
@@ -271,6 +291,7 @@ export class Panels {
     this.jobs.delete(id);
     this.timers.delete(id);
     this.refs.delete(id);
+    this.hashes.delete(id);
   }
   stop() {
     this.closed = true;

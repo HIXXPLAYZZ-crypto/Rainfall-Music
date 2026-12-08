@@ -2,86 +2,65 @@
 
 ## VPS Hardware Sizing Recommendations
 
-The complete Docker Compose stack runs **PostgreSQL 18**, **Redis 8**, **Lavalink v4.2.2 (JVM)**, and **Sonata (Node.js 26)** — plus optional **Caddy**, **Prometheus**, and **Grafana**.
+The containerized stack runs **Rainfall Music (Node.js 26)**, **Self-Hosted Lavalink v4.2.2 (JVM + youtube-plugin 1.18.2 + LavaSrc 4.8.3)**, **Private Redis 8**, and **Existing Supabase PostgreSQL** (or bundled **PostgreSQL 18** via `--profile local-db`) — plus optional **Caddy TLS Proxy**, **Prometheus**, and **Grafana**:
 
-| Server Profile             | Suitability                               | Notes & Capacity Guidance                                                                                                                                       |
-| -------------------------- | ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **1 vCPU / 1 GB RAM**      | **INSUFFICIENT** for full stack           | JVM Lavalink (`-Xmx512m`) + PostgreSQL + Redis + Node.js will trigger OOM kills or severe swap thrashing. Use at least 2 GB RAM (or offload DB/Lavalink).       |
-| **2 vCPU / 2 GB RAM**      | **Minimum** (bot + DB + Redis + Lavalink) | Suitable for small private deployments (do not enable `monitoring` profile on 2 GB RAM without 2 GB swap).                                                      |
-| **2 vCPU / 4 GB RAM**      | **Recommended Single-VPS**                | Comfortably runs bot, dashboard, Caddy TLS, PostgreSQL, Redis, Lavalink, and monitoring.                                                                        |
-| **4 vCPU / 8 GB RAM**      | **Medium / Public Production**            | Dedicated headroom for audio encoding/filters across many concurrent voice players, dashboard traffic, and backups.                                             |
-| **Distributed Multi-Node** | **Large Public Deployments**              | Separate PostgreSQL + Redis host, multiple shard workers (`SHARD_ID`/`SHARD_COUNT`), and regional Lavalink v4.2+ nodes behind private VPC/WireGuard networking. |
+| Server Profile             | Suitability                       | Notes & Capacity Guidance                                                                                                                                |
+| -------------------------- | --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **1 vCPU / 1 GB RAM**      | **INSUFFICIENT** for full stack   | JVM Lavalink + Redis + Node.js risk OOM/swap thrashing. Use at least 2 GB RAM (or offload Lavalink).                                                     |
+| **2 vCPU / 2 GB RAM**      | **Minimum**                       | Fits small private bots (`--max-old-space-size`, `-Xmx512m`) without the `monitoring` profile.                                                           |
+| **2 vCPU / 4 GB RAM**      | **Recommended Single-VPS**        | Comfortably runs bot, self-hosted Lavalink, private Redis, dashboard, and backups.                                                                       |
+| **4 vCPU+ / 8 GB+ RAM**    | **Production Headroom**           | High capacity for concurrent guild audio pipelines, JVM headroom (`-Xmx768m`), and observability.                                                        |
+| **Distributed Multi-Node** | **Large Multi-Shard Deployments** | Dedicated external PostgreSQL + Redis, multiple shard workers (`SHARD_ID`/`SHARD_COUNT`), and multi-region Lavalink v4.2+ nodes over private networking. |
 
-> Note: Actual simultaneous voice player capacity depends heavily on active audio filters (timescale/EQ resampling on Lavalink) and source bandwidth; measure with `sonata_players`, JVM heap, and CPU load in Grafana rather than relying on arbitrary guild counts.
+> Observed VPS production footprint on Ubuntu 22.04 (`12 vCPU / 47 GiB RAM`) for idle/active monitoring: `bot` `~117 MiB` (limit `768 MiB`), `lavalink` `~241 MiB` (limit `1 GiB`), `redis` `~5.6 MiB` (limit `256 MiB`, `192M` cap).
 
-## Docker Compose Deployment (Linux / Ubuntu VPS / Windows Docker Desktop)
+## Docker Compose Deployment (Production VPS)
 
-1. **Generate secrets and `.env`**:
-
-   ```bash
-   node scripts/init-env.mjs
-   ```
-
-   Edit `.env` and populate `DISCORD_TOKEN`, `DISCORD_APPLICATION_ID`, and `OWNER_IDS`.
-
-2. **Build, register commands, and start**:
+1. **Prepare hardened environment (`.env`, `chmod 600`)**:
 
    ```bash
-   pnpm install --frozen-lockfile
-   pnpm generate
-   pnpm build
-   pnpm register
-   docker compose up -d
+   node scripts/init-env.mjs --single
+   chmod 600 .env
    ```
 
-3. **Enable Web Dashboard (Caddy HTTPS) and Monitoring**:
-   Update `.env`:
+   Configure `DISCORD_TOKEN`, `DISCORD_APPLICATION_ID`, `OWNER_IDS`, `DATABASE_URL` (external Supabase session pooler or `postgresql://sonata:<POSTGRES_PASSWORD>@postgres:5432/sonata` with `--profile local-db`), `REDIS_PASSWORD`, `LAVALINK_PASSWORD`, `LAVALINK_NODES`, `ALLOW_LAVALINK_HTTP=false`, `SEARCH_SOURCES=ytmusic,youtube,spotify`, and optional `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET`.
 
-   ```env
-   DASHBOARD_ENABLED=true
-   DASHBOARD_URL=https://music.example.org
-   DISCORD_CLIENT_SECRET=your-oauth-secret
-   DOMAIN=music.example.org
+2. **Build, migrate & start core stack**:
+
+   ```bash
+   docker compose build bot
+   docker compose up -d media-init redis lavalink
+   docker compose run --rm -T migrate
+   docker compose up -d bot
    ```
 
-   Ensure DNS `A`/`AAAA` records point to your server and ports `80` and `443` are open, then run:
+   If deploying bundled PostgreSQL instead of external Supabase/PostgreSQL:
+
+   ```bash
+   docker compose --profile local-db up -d
+   ```
+
+3. **Register Slash Commands**:
+
+   ```bash
+   docker compose exec -T bot node --env-file-if-exists=.env dist/apps/register.js
+   ```
+
+4. **Enable Optional Web Dashboard & Monitoring**:
+   Ensure `DASHBOARD_ENABLED=true`, `DASHBOARD_URL=https://music.example.org`, `DISCORD_CLIENT_SECRET`, `SESSION_SECRET` (`32+` chars), and `DOMAIN` are set in `.env` (override `WEB_HTTP_PORT`/`WEB_HTTPS_PORT` if host Nginx already uses `80`/`443`):
 
    ```bash
    docker compose --profile web --profile monitoring up -d
    ```
 
-4. **Using Nginx instead of Caddy**:
-   A production Nginx reverse proxy template with TLS and SSE `proxy_buffering off` is provided at [infrastructure/nginx/sonata.conf](../infrastructure/nginx/sonata.conf).
+5. **Nginx Reverse Proxy Option**:
+   A production Nginx template with TLS and SSE `proxy_buffering off` is included at [infrastructure/nginx/sonata.conf](../infrastructure/nginx/sonata.conf).
 
-## Native Ubuntu / Linux Server Deployment (systemd)
-
-1. Install Node.js 26 LTS, `pnpm@12.26.0`, PostgreSQL 18, Redis 8, Java 17+ (for Lavalink v4.2.2), and build Sonata:
-   ```bash
-   pnpm install --frozen-lockfile
-   pnpm generate
-   pnpm build
-   pnpm migrate
-   pnpm register
-   ```
-2. Update `LAVALINK_NODES` in `.env` from `lavalink:2333` to `127.0.0.1:2333` and set `MEDIA_DIR=/opt/sonata/media`.
-3. Validate configuration:
-   ```bash
-   pnpm preflight
-   ```
-4. Install the systemd service from [infrastructure/systemd/sonata.service](../infrastructure/systemd/sonata.service):
-   ```bash
-   sudo cp infrastructure/systemd/sonata.service /etc/systemd/system/sonata.service
-   sudo systemctl daemon-reload
-   sudo systemctl enable --now sonata
-   ```
-
-## Local Development (Windows / macOS / Linux)
-
-Run only backing services in Docker while running Sonata locally with hot TypeScript execution (`tsx`):
+## Local Development
 
 ```bash
-docker compose -f docker-compose.yml -f infrastructure/native-services.yml up -d postgres redis lavalink
-# Set DATABASE_URL, REDIS_URL, and LAVALINK_NODES to 127.0.0.1 in .env
+# Start Redis, Lavalink, and local PostgreSQL cleanly on loopback ports:
+docker compose --profile local-db -f docker-compose.yml -f infrastructure/native-services.yml up -d postgres redis lavalink
 pnpm generate
 pnpm migrate
 pnpm dev
@@ -89,5 +68,6 @@ pnpm dev
 
 ## Security & Network Isolation
 
-- `docker-compose.yml` keeps PostgreSQL (`5432`), Redis (`6379`), Lavalink (`2333`), and Prometheus (`9090`) on Docker's internal bridge network by default — only Caddy (`80`/`443`) and localhost-bound Grafana (`127.0.0.1:3000`) expose host ports.
-- The bot container runs as non-root `USER node` with `no-new-privileges: true`.
+- `docker-compose.yml` isolates `redis` strictly on `private` (`internal: true`) with zero host ports exposed; `lavalink` sits on `private` + `egress` with **no** host ports exposed.
+- Only `bot` metrics/health binds locally to `127.0.0.1:9091:9091` (never `0.0.0.0`); `proxy` ports are only exposed under `--profile web`.
+- All three core containers drop root (`bot`: uid `1000 node`, `lavalink`: uid `322 lavalink`, `redis`: PID 1 `redis`) with `no-new-privileges:true`, bounded CPU/RAM limits, and JSON log rotation (`10m` x `3`).

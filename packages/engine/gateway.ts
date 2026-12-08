@@ -13,7 +13,13 @@ import {
 import { audioFilters } from "./filters.js";
 import { MediaStore, type MediaOptions } from "./media.js";
 import { MusicBrainz } from "./catalog.js";
-import { BoundedRest, Resolver, type SearchSource } from "./providers.js";
+import {
+  BoundedRest,
+  Resolver,
+  type ProgressiveSearchResult,
+  type SearchSource,
+} from "./providers.js";
+import { SpotifyClient, type SpotifyOptions } from "./spotify.js";
 import {
   position,
   recommend as chooseRecommendation,
@@ -31,6 +37,7 @@ export interface AudioOptions {
   allowHttpSource?: boolean;
   media?: MediaOptions;
   musicBrainzContact?: string;
+  spotify?: SpotifyOptions;
   onEnd(
     guildId: string,
     trackId: string,
@@ -70,6 +77,7 @@ export class AudioGateway {
     { trackId?: string; message: string }
   >();
   private readonly retriedTracks = new Set<string>();
+  private readonly failingOver = new Set<string>();
   private readonly serial = new Map<string, Promise<void>>();
   private readonly timer: ReturnType<typeof setInterval>;
   private closing = false;
@@ -113,6 +121,7 @@ export class AudioGateway {
         ? new MusicBrainz(options.musicBrainzContact)
         : undefined,
       options.onCache,
+      new SpotifyClient(options.spotify ?? {}),
     );
     this.backend.on("ready", (name, resumed) =>
       this.background(this.ready(name, resumed)),
@@ -351,7 +360,7 @@ export class AudioGateway {
             ).find((n) => n.name !== name);
             if (!other) return;
             if (player.node.state === Constants.State.CONNECTED)
-              await player.destroy();
+              await player.destroy().catch(() => {});
             await this.restore(player, other, state);
           }),
         ),
@@ -393,6 +402,17 @@ export class AudioGateway {
     sources?: string[],
   ): Promise<Track[]> {
     return this.resolver.search(query, requester, sources);
+  }
+  searchProgressive(
+    query: string,
+    requester: string,
+    opts?: {
+      sources?: string[];
+      maxPlaylist?: number;
+      signal?: AbortSignal;
+    },
+  ): Promise<ProgressiveSearchResult> {
+    return this.resolver.searchProgressive(query, requester, opts);
   }
   async recommend(
     s: PlayerState,
@@ -451,14 +471,12 @@ export class AudioGateway {
     ) => {
       const requestId = id(track);
       if (!requestId) return;
+      if (reason === "failed" && this.failingOver.has(requestId)) return;
       const recorded = this.playErrors.get(p.guildId);
       const detail =
         !recorded || (recorded.trackId && recorded.trackId !== requestId)
           ? undefined
           : recorded.message;
-      if (reason === "failed" && p.node?.name) {
-        this.recordFailure(p.node.name);
-      }
       if (
         allowFailover &&
         reason === "failed" &&
@@ -472,6 +490,7 @@ export class AudioGateway {
         const state = this.applied.get(p.guildId);
         if (other && state?.current?.id === requestId) {
           this.retriedTracks.add(requestId);
+          this.failingOver.add(requestId);
           if (this.retriedTracks.size > 500) {
             this.retriedTracks.delete(
               this.retriedTracks.values().next().value!,
@@ -494,6 +513,8 @@ export class AudioGateway {
                   detail,
                 );
               }
+            }).finally(() => {
+              this.failingOver.delete(requestId);
             }),
             p.guildId,
           );
@@ -522,7 +543,7 @@ export class AudioGateway {
       const msg = "Track playback stalled on " + (p.node?.name ?? "node") + ".";
       this.playErrors.set(p.guildId, {
         trackId: e?.track ? id(e.track) : undefined,
-        message: msg,
+        message: "Track playback stalled while buffering.",
       });
       this.options.onError(new Error(msg), p.guildId);
       if (e?.track) end(e.track, "failed", true);
@@ -568,7 +589,12 @@ export class AudioGateway {
         ") on " +
         (p.node?.name ?? "node") +
         ".";
-      this.playErrors.set(p.guildId, { message: msg });
+      this.playErrors.set(p.guildId, {
+        message:
+          e.code === 4017
+            ? "Voice encryption compatibility issue. Please retry."
+            : "Voice connection interrupted; reconnecting.",
+      });
       this.options.onError(new Error(msg), p.guildId);
     });
     p.on("update", (e) => {
@@ -605,6 +631,7 @@ export class AudioGateway {
     _previous?: PlayerState,
   ): Promise<void> {
     return this.lock(guild, async () => {
+      if (this.closing) return;
       if (!state.voiceChannelId) {
         await this.leave(guild);
         return;
@@ -632,8 +659,17 @@ export class AudioGateway {
       if (!old || changed) Object.assign(update, this.full(state));
       else {
         if (old.paused !== state.paused) update.paused = state.paused;
-        if (old.seekRevision !== state.seekRevision && state.current?.seekable)
-          update.position = position(state);
+        if (
+          old.seekRevision !== state.seekRevision &&
+          !state.current?.isStream
+        ) {
+          if (state.current?.seekable) update.position = position(state);
+          else if (state.current && position(state) === 0)
+            update.track = {
+              encoded: state.current.encoded,
+              userData: { requestId: state.current.id },
+            };
+        }
         if (old.muted !== state.muted || old.volume !== state.volume)
           update.volume = state.muted ? 0 : state.volume;
         if (
@@ -692,5 +728,11 @@ export class AudioGateway {
     }
     this.playErrors.clear();
     this.retriedTracks.clear();
+    this.failingOver.clear();
+    this.restClients.clear();
+    this.circuits.clear();
+    this.probes.clear();
+    this.retry.clear();
+    this.applied.clear();
   }
 }

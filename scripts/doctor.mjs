@@ -27,9 +27,14 @@ function splitHostPort(target, fallbackPort) {
 const major = Number(process.versions.node.split(".")[0]);
 if (major < 24) {
   console.error(
-    `Unsupported Node.js ${process.version}. Expected Node.js LTS (24+ or 26.x).`,
+    `Unsupported Node.js ${process.version}. Expected Node.js 26.x (see package.json engines).`,
   );
   process.exit(1);
+}
+if (major < 26) {
+  console.warn(
+    `Warning: Node.js ${process.version} detected; production targets Node.js >=26.13.0 <27.`,
+  );
 }
 
 let cfg;
@@ -93,7 +98,7 @@ for (const c of checks) {
   const ok = await probeTcp(c.host, c.port);
   const note =
     !ok && c.dockerOnly
-      ? " (Docker Compose hostname; run `node scripts/init-env.mjs --native --force` for localhost)"
+      ? " (Docker Compose internal hostname; check inside the container network with `docker compose exec bot`)"
       : "";
   console.log(
     `- ${c.label} [${c.host}:${c.port}]: ${ok ? "OK" : "UNREACHABLE"}${note}`,

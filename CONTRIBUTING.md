@@ -1,6 +1,6 @@
-# Contributing to Sonata
+# Contributing to Rainfall Music
 
-Thank you for contributing to Sonata.
+Thank you for contributing to Rainfall Music.
 
 ## Prerequisites
 
@@ -13,13 +13,14 @@ Thank you for contributing to Sonata.
 ```bash
 pnpm install --frozen-lockfile
 pnpm generate
-node scripts/init-env.mjs
+node scripts/init-env.mjs --single
 ```
 
 Start backing services (PostgreSQL 18, Redis 8, Lavalink 4.2.2) in native service mode:
 
 ```bash
-docker compose -f docker-compose.yml -f infrastructure/native-services.yml up -d postgres redis lavalink
+# Set MEDIA_DIR (e.g. ./work/media) and localhost endpoints in .env
+docker compose --profile local-db -f docker-compose.yml -f infrastructure/native-services.yml up -d postgres redis lavalink
 pnpm migrate
 pnpm dev
 ```

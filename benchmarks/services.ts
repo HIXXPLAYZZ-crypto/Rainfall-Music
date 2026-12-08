@@ -114,7 +114,7 @@ try {
         at: new Date().toISOString(),
         node: process.version,
         os: os.platform() + " " + os.release(),
-        cpu: os.cpus()[0].model,
+        cpu: os.cpus()[0]?.model ?? "unknown",
         logicalCpus: os.cpus().length,
         notes:
           "Local PostgreSQL and Redis over TCP. One guild, single current track. Audio test double, synthetic requester, no Discord network traffic.",

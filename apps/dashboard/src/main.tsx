@@ -603,11 +603,28 @@ function Desk({
 
   const run: Run = useCallback(
     async (command, args = {}) => {
-      if (inflight.current) return;
-      inflight.current = true;
-      setBusy(true);
-      setWarning("");
-      setNotice("");
+      const reading = [
+        "favorites",
+        "history",
+        "listeningstats",
+        "toptracks",
+        "topartists",
+        "playlist list",
+        "playlist view",
+        "status",
+        "nodeinfo",
+        "dev health",
+        "dev nodes",
+        "dev metrics",
+        "dev cache",
+      ].includes(command);
+      if (!reading && inflight.current) return;
+      if (!reading) {
+        inflight.current = true;
+        setBusy(true);
+        setWarning("");
+        setNotice("");
+      }
       try {
         const result = await api<Reply>(base + "/action", {
           method: "POST",
@@ -618,21 +635,6 @@ function Desk({
           },
           body: JSON.stringify({ command, args }),
         });
-        const reading = [
-          "favorites",
-          "history",
-          "listeningstats",
-          "toptracks",
-          "topartists",
-          "playlist list",
-          "playlist view",
-          "status",
-          "nodeinfo",
-          "dev health",
-          "dev nodes",
-          "dev metrics",
-          "dev cache",
-        ].includes(command);
         if (!reading && alive.current) {
           setNotice(result.message);
           await refresh();
@@ -644,8 +646,10 @@ function Desk({
             err instanceof Error ? err.message : "Unable to apply this change.",
           );
       } finally {
-        inflight.current = false;
-        if (alive.current) setBusy(false);
+        if (!reading) {
+          inflight.current = false;
+          if (alive.current) setBusy(false);
+        }
       }
     },
     [base, session.csrf, refresh],
@@ -687,9 +691,9 @@ function Desk({
             key={
               page +
               ":" +
-              (page === "filters"
-                ? state.filters.join()
-                : state.settings.language)
+              state.filters.join() +
+              ":" +
+              JSON.stringify(state.settings)
             }
             page={page}
             v={state}
@@ -725,7 +729,9 @@ function App() {
     void api<Session>("/api/session")
       .then((s) => {
         setSession(s);
-        const last = localStorage.getItem("sonata-guild");
+        const last =
+          localStorage.getItem("rainfall-guild") ??
+          localStorage.getItem("sonata-guild");
         setGuildId(
           s.guilds.find((g) => g.id === last)?.id || s.guilds[0]?.id || "",
         );
@@ -799,7 +805,7 @@ function App() {
               value={guildId}
               onChange={(e) => {
                 setGuildId(e.target.value);
-                localStorage.setItem("sonata-guild", e.target.value);
+                localStorage.setItem("rainfall-guild", e.target.value);
               }}
             >
               {!guild && <option>No servers available</option>}
@@ -854,7 +860,10 @@ function App() {
 }
 
 document.documentElement.dataset.theme =
-  localStorage.getItem("sonata-theme") === "light" ? "light" : "dark";
+  (localStorage.getItem("rainfall-theme") ??
+    localStorage.getItem("sonata-theme")) === "light"
+    ? "light"
+    : "dark";
 createRoot(document.getElementById("root")!).render(<App />);
 
 class ApiError extends Error {
@@ -868,12 +877,33 @@ class ApiError extends Error {
 
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, { credentials: "same-origin", ...init });
-  const data = await res.json();
-  if (!res.ok)
+  const raw = await res.text();
+  let data: Record<string, unknown> = {};
+  if (raw) {
+    try {
+      data = JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+      if (!res.ok) {
+        throw new ApiError(
+          res.status,
+          "The request failed (" + res.status + "). Please try again.",
+        );
+      }
+      throw new ApiError(res.status, "Invalid response from dashboard server.");
+    }
+  }
+  if (!res.ok) {
+    const reqId =
+      typeof data.requestId === "string" && data.requestId
+        ? " (ref: " + data.requestId.slice(0, 8) + ")"
+        : "";
     throw new ApiError(
       res.status,
-      data.error || "The request failed. Please try again.",
+      (typeof data.error === "string" && data.error
+        ? data.error
+        : "The request failed. Please try again.") + reqId,
     );
+  }
   return data as T;
 }
 
@@ -884,9 +914,9 @@ const clock = (ms: number) => {
 
 function Logo() {
   return (
-    <a className="logo" href="#player" aria-label="Sonata home">
+    <a className="logo" href="#player" aria-label="Rainfall Music home">
       <img width="32" height="32" alt="" src="/favicon.svg" />
-      Sonata<span className="logo-dot">.</span>
+      Rainfall<span className="logo-dot">.</span>
     </a>
   );
 }
@@ -902,7 +932,7 @@ function Theme() {
       aria-label={light ? "Switch to dark theme" : "Switch to light theme"}
       onClick={() => {
         document.documentElement.dataset.theme = light ? "dark" : "light";
-        localStorage.setItem("sonata-theme", light ? "dark" : "light");
+        localStorage.setItem("rainfall-theme", light ? "dark" : "light");
         setLight(!light);
       }}
     >
@@ -970,7 +1000,7 @@ function PublicText({ page }: { page: "docs" | "privacy" }) {
         </>
       ) : (
         <>
-          <h3>What Sonata stores</h3>
+          <h3>What Rainfall Music stores</h3>
           <p>
             The service uses Discord user and server IDs for access, requests,
             playlists, and favorites. Personal listening history and statistics
@@ -1042,7 +1072,7 @@ function Landing({ page }: { page: Page }) {
           <div className="sleeve">
             <Disc large />
             <div className="sleeve-foot">
-              <strong>Sonata</strong>
+              <strong>Rainfall Music</strong>
               <span>VOICE CHANNEL PLAYER</span>
             </div>
           </div>
@@ -1239,7 +1269,7 @@ function Player({ v, run, busy }: { v: WebView; run: Run; busy: boolean }) {
             initial={String(v.volume)}
             type="number"
             min={0}
-            max={100}
+            max={v.settings.maxVolume ?? 100}
             disabled={locked}
             onSave={(value) => run("volume", { value: Number(value) })}
           />
@@ -1841,7 +1871,7 @@ function Collection({
                   );
                   const a = document.createElement("a");
                   a.href = href;
-                  a.download = "sonata-personal-data.json";
+                  a.download = "rainfall-personal-data.json";
                   a.click();
                   setTimeout(() => URL.revokeObjectURL(href), 1000);
                 }
@@ -1853,7 +1883,11 @@ function Collection({
               className="danger"
               disabled={busy}
               onClick={() => {
-                if (confirm("Permanently delete your personal Sonata data?"))
+                if (
+                  confirm(
+                    "Permanently delete your personal Rainfall Music data?",
+                  )
+                )
                   void command("privacy delete", { confirm: true });
               }}
             >

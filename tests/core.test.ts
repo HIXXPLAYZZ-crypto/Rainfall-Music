@@ -95,9 +95,23 @@ describe("application permissions", () => {
           ],
         }),
       );
+      const mem = new Map<string, string>();
+      const cache = {
+        key: async (k: string) => mem.get(k) ?? null,
+        put: async (k: string, v: string) => {
+          mem.set(k, v);
+        },
+      };
       expect(
-        (await lyrics("Artist", "Song", 0, 2500, { directory: dir })).message,
+        (await lyrics("Artist", "Song", 0, 2500, { directory: dir, cache }))
+          .message,
       ).toContain("Test author");
+      await rm(join(dir, songKey("Artist", "Song") + ".json"));
+      // Second call serves from cache and highlights active timestamp cleanly.
+      expect(
+        (await lyrics("Artist", "Song", 0, 2500, { directory: dir, cache }))
+          .message,
+      ).toContain("Second line");
       await expect(
         lyrics("Artist", "Other", 1, 0, { directory: dir }),
       ).rejects.toThrow(/lyrics/);
