@@ -605,137 +605,147 @@ export function createGateway(
   }
 
   async function prefix(m: Message) {
-    if (
-      config.prefixMode === false ||
-      !m.inGuild() ||
-      m.author.bot ||
-      m.webhookId ||
-      !m.member
-    )
-      return;
-    const cfg = await guildPrefixSettings(m.guildId);
-    if (!cfg.prefixMode) return;
-    const file = m.attachments?.first();
-    const validAttachmentUrl =
-      file && file.size <= 24 * 1024 * 1024 && isAudioAttachmentName(file.name)
-        ? file.url
-        : undefined;
-    const playlistFile =
-      file && playlistAttachmentFormat(file.name) ? file : undefined;
-    const trimmed = m.content.trim();
-    const afterPrefix =
-      cfg.prefix && trimmed.startsWith(cfg.prefix)
-        ? trimmed.slice(cfg.prefix.length).trim()
-        : "";
-    if (/^spotify\s+(?:connect|link)\b/i.test(afterPrefix)) {
-      await m.reply({
-        content:
-          "Run the private `/spotify connect` slash command to link your Spotify account safely.",
-        allowedMentions: { parse: [], repliedUser: false },
-      });
-      return;
-    }
-    let parsed: ParsedPrefixCommand | null = null;
-    if (
-      playlistFile &&
-      trimmed.startsWith(cfg.prefix) &&
-      /^(?:p(?:lay)?|import)$/i.test(afterPrefix)
-    ) {
-      try {
-        const downloaded = await downloadPlaylistAttachment(playlistFile);
-        parsed = {
-          command: "queue import",
-          args: { urls: downloaded.content, format: downloaded.format },
-          trigger: "prefix",
-        };
-      } catch (e) {
-        const msg =
-          e instanceof PublicError
-            ? e.message
-            : "Unable to read the attached playlist file.";
+    if (!m.inGuild() || m.author.bot || m.webhookId) return;
+    let replyDelay = 750;
+    const runPrefix = async () => {
+      if (config.prefixMode === false || !m.member) return;
+      const cfg = await guildPrefixSettings(m.guildId);
+      if (!cfg.prefixMode) return;
+      const file = m.attachments?.first();
+      const validAttachmentUrl =
+        file &&
+        file.size <= 24 * 1024 * 1024 &&
+        isAudioAttachmentName(file.name)
+          ? file.url
+          : undefined;
+      const playlistFile =
+        file && playlistAttachmentFormat(file.name) ? file : undefined;
+      const trimmed = m.content.trim();
+      const afterPrefix =
+        cfg.prefix && trimmed.startsWith(cfg.prefix)
+          ? trimmed.slice(cfg.prefix.length).trim()
+          : "";
+      if (/^spotify\s+(?:connect|link)\b/i.test(afterPrefix)) {
+        replyDelay = 350;
         await m.reply({
-          content: msg,
+          content:
+            "Run the private `/spotify connect` slash command to link your Spotify account safely.",
           allowedMentions: { parse: [], repliedUser: false },
         });
         return;
       }
-    } else {
-      parsed = parsePrefixCommand(m.content, {
-        prefix: cfg.prefix,
-        botId: client.user?.id,
-        allowNoPrefix: cfg.noPrefix.has(m.author.id ?? m.member.id),
-        attachmentUrl: validAttachmentUrl,
-      });
-    }
-    if (
-      parsed &&
-      (parsed.command === "play" || parsed.command === "queue import") &&
-      !String(parsed.args.query ?? parsed.args.urls ?? "").trim()
-    ) {
-      parsed = null;
-    }
-    if (!parsed) {
+      let parsed: ParsedPrefixCommand | null = null;
       if (
-        file &&
-        !validAttachmentUrl &&
-        !playlistFile &&
+        playlistFile &&
         trimmed.startsWith(cfg.prefix) &&
         /^(?:p(?:lay)?|import)$/i.test(afterPrefix)
       ) {
+        try {
+          const downloaded = await downloadPlaylistAttachment(playlistFile);
+          parsed = {
+            command: "queue import",
+            args: { urls: downloaded.content, format: downloaded.format },
+            trigger: "prefix",
+          };
+        } catch (e) {
+          const msg =
+            e instanceof PublicError
+              ? e.message
+              : "Unable to read the attached playlist file.";
+          replyDelay = 350;
+          await m.reply({
+            content: msg,
+            allowedMentions: { parse: [], repliedUser: false },
+          });
+          return;
+        }
+      } else {
+        parsed = parsePrefixCommand(m.content, {
+          prefix: cfg.prefix,
+          botId: client.user?.id,
+          allowNoPrefix: cfg.noPrefix.has(m.author.id ?? m.member.id),
+          attachmentUrl: validAttachmentUrl,
+        });
+      }
+      if (
+        parsed &&
+        (parsed.command === "play" || parsed.command === "queue import") &&
+        !String(parsed.args.query ?? parsed.args.urls ?? "").trim()
+      ) {
+        parsed = null;
+      }
+      if (!parsed) {
+        if (
+          file &&
+          !validAttachmentUrl &&
+          !playlistFile &&
+          trimmed.startsWith(cfg.prefix) &&
+          /^(?:p(?:lay)?|import)$/i.test(afterPrefix)
+        ) {
+          replyDelay = 350;
+          await m.reply({
+            content:
+              "Attach an MP3/WAV/FLAC/OGG/AAC/M4A file (up to 24 MiB) or a .csv/.txt playlist export (up to 256 KiB).",
+            allowedMentions: { parse: [], repliedUser: false },
+          });
+        }
+        return;
+      }
+      replyDelay = 350;
+      try {
+        if (
+          parsed.command === "prefix noprefix" &&
+          typeof parsed.args.member === "string" &&
+          ["add", "toggle"].includes(String(parsed.args.action ?? ""))
+        ) {
+          const mentioned =
+            m.mentions?.users?.get(parsed.args.member) ??
+            client.users?.cache?.get(parsed.args.member);
+          if (mentioned?.bot)
+            throw new PublicError("Bots cannot be granted no-prefix mode.");
+        }
+        const result = await control.run(
+          m.guildId,
+          memberActor(m.member),
+          parsed.command,
+          parsed.args,
+          m.id,
+        );
+        if (
+          parsed.command.startsWith("prefix ") ||
+          parsed.command.startsWith("setup ")
+        ) {
+          prefixCache.delete(m.guildId);
+        }
+        const inVoiceChat = m.channelId === m.member.voice.channelId;
         await m.reply({
           content:
-            "Attach an MP3/WAV/FLAC/OGG/AAC/M4A file (up to 24 MiB) or a .csv/.txt playlist export (up to 256 KiB).",
+            inVoiceChat || publicReplyCommands.has(parsed.command)
+              ? result.message.slice(0, 1900)
+              : "Request received. Open your voice channel chat or use /nowplaying for details.",
+          allowedMentions: { parse: [], repliedUser: false },
+        });
+      } catch (e) {
+        const userVisible =
+          e instanceof PublicError || e instanceof PlayerError;
+        let ref: string | undefined;
+        if (!userVisible) {
+          ref = randomBytes(4).toString("hex");
+          log("discord.prefix#" + ref, e);
+        }
+        await m.reply({
+          content: userVisible
+            ? e.message.slice(0, 1800)
+            : "Playback request failed." + (ref ? " (ref: " + ref + ")" : ""),
           allowedMentions: { parse: [], repliedUser: false },
         });
       }
-      return;
-    }
+    };
     try {
-      if (
-        parsed.command === "prefix noprefix" &&
-        typeof parsed.args.member === "string" &&
-        ["add", "toggle"].includes(String(parsed.args.action ?? ""))
-      ) {
-        const mentioned =
-          m.mentions?.users?.get(parsed.args.member) ??
-          client.users?.cache?.get(parsed.args.member);
-        if (mentioned?.bot)
-          throw new PublicError("Bots cannot be granted no-prefix mode.");
-      }
-      const result = await control.run(
-        m.guildId,
-        memberActor(m.member),
-        parsed.command,
-        parsed.args,
-        m.id,
-      );
-      if (
-        parsed.command.startsWith("prefix ") ||
-        parsed.command.startsWith("setup ")
-      ) {
-        prefixCache.delete(m.guildId);
-      }
-      const inVoiceChat = m.channelId === m.member.voice.channelId;
-      await m.reply({
-        content:
-          inVoiceChat || publicReplyCommands.has(parsed.command)
-            ? result.message.slice(0, 1900)
-            : "Request received. Open your voice channel chat or use /nowplaying for details.",
-        allowedMentions: { parse: [], repliedUser: false },
-      });
-    } catch (e) {
-      const userVisible = e instanceof PublicError || e instanceof PlayerError;
-      let ref: string | undefined;
-      if (!userVisible) {
-        ref = randomBytes(4).toString("hex");
-        log("discord.prefix#" + ref, e);
-      }
-      await m.reply({
-        content: userVisible
-          ? e.message.slice(0, 1800)
-          : "Playback request failed." + (ref ? " (ref: " + ref + ")" : ""),
-        allowedMentions: { parse: [], repliedUser: false },
-      });
+      await runPrefix();
+    } finally {
+      if (panels.tracksChannel(m.guildId, m.channelId))
+        panels.repost(m.guildId, replyDelay);
     }
   }
 
@@ -768,8 +778,7 @@ export function createGateway(
       client.on(Events.ChannelUpdate, onChannelUpdate);
       client.on(Events.GuildDelete, onGuildDelete);
       client.on(Events.ClientReady, onReady);
-      if (config.prefixMode !== false)
-        client.on(Events.MessageCreate, onMessage);
+      client.on(Events.MessageCreate, onMessage);
       if (client.isReady()) onReady();
     },
     stop() {

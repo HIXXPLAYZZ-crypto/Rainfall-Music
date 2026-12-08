@@ -441,4 +441,59 @@ describe("Discord access and acknowledgement", () => {
       vi.useRealTimers();
     }
   });
+  it("moves the panel to the bottom after user input or when the active track changes, unless pinned", async () => {
+    vi.useFakeTimers();
+    const h = panelHarness();
+    try {
+      await h.manager.refresh(guildId);
+      const m1 = h.all.get("1")!;
+      expect(h.vc.send).toHaveBeenCalledTimes(1);
+      expect(h.manager.isCurrent(guildId, "1")).toBe(true);
+
+      // User input in channel schedules a repost to the bottom and retires the previous message.
+      h.manager.repost(guildId, 400);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(h.vc.send).toHaveBeenCalledTimes(2);
+      expect(m1.delete).toHaveBeenCalledTimes(1);
+      const m2 = h.all.get("2")!;
+      expect(h.manager.isCurrent(guildId, "2")).toBe(true);
+      expect(h.manager.isCurrent(guildId, "1")).toBe(false);
+
+      // Gateway MessageDelete for the retired panel does not trigger a loop.
+      await h.manager.deleted(guildId, "1");
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(h.vc.send).toHaveBeenCalledTimes(2);
+      expect(m2.delete).not.toHaveBeenCalled();
+
+      // Track advances to the next song -> old panel retired, new panel posted at bottom.
+      h.s.state.current = { ...track, id: "t2", title: "Second Track" };
+      h.manager.schedule(guildId, 0);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(h.vc.send).toHaveBeenCalledTimes(3);
+      expect(m2.delete).toHaveBeenCalledTimes(1);
+      const m3 = h.all.get("3")!;
+      expect(h.manager.isCurrent(guildId, "3")).toBe(true);
+
+      // Playing song finishes (queue empty) -> moves panel down once more.
+      h.s.state.current = null;
+      h.manager.schedule(guildId, 0);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(h.vc.send).toHaveBeenCalledTimes(4);
+      expect(m3.delete).toHaveBeenCalledTimes(1);
+      const m4 = h.all.get("4")!;
+      expect(h.manager.isCurrent(guildId, "4")).toBe(true);
+
+      // Pinned panels remain edited in place rather than deleting/reposting.
+      h.s.settings.pinPanel = true;
+      h.s.state.current = { ...track, id: "t3", title: "Pinned Track" };
+      h.manager.repost(guildId, 400);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(h.vc.send).toHaveBeenCalledTimes(4);
+      expect(m4.delete).not.toHaveBeenCalled();
+      expect(m4.edit).toHaveBeenCalled();
+    } finally {
+      h.manager.stop();
+      vi.useRealTimers();
+    }
+  });
 });

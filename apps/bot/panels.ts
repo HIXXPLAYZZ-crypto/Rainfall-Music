@@ -56,6 +56,8 @@ export class Panels {
   private timers = new Map<string, Clock>();
   private refs = new Map<string, PanelRef>();
   private hashes = new Map<string, string>();
+  private lastTrackIds = new Map<string, string | null>();
+  private repostPending = new Set<string>();
   private closed = false;
   constructor(
     private readonly client: Client,
@@ -64,6 +66,16 @@ export class Panels {
   ) {}
   isCurrent(guildId: string, messageId: string) {
     return this.refs.get(guildId)?.messageId === messageId;
+  }
+  tracksChannel(guildId: string, channelId: string) {
+    if (this.refs.get(guildId)?.channelId === channelId) return true;
+    const guild = this.client.guilds.cache.get(guildId);
+    return guild?.members.me?.voice.channelId === channelId;
+  }
+  repost(guildId: string, delay = 700) {
+    if (this.closed || !this.client.guilds.cache.has(guildId)) return;
+    this.repostPending.add(guildId);
+    this.schedule(guildId, delay);
   }
   schedule(guildId: string, delay = 0) {
     if (this.closed || !this.client.guilds.cache.has(guildId)) return;
@@ -183,7 +195,14 @@ export class Panels {
       this.platform.getPanel(guildId),
     ]);
     if (old) this.refs.set(guildId, old);
+    const pendingRepost = this.repostPending.delete(guildId);
     const { state, settings } = snap;
+    const nextTrackId = state.current?.id ?? null;
+    const hadPrevTrack = this.lastTrackIds.has(guildId);
+    const prevTrackId = this.lastTrackIds.get(guildId) ?? null;
+    this.lastTrackIds.set(guildId, nextTrackId);
+    const songChanged =
+      hadPrevTrack && prevTrackId !== null && prevTrackId !== nextTrackId;
     this.reconcileTimeout(guild, snap);
     if (!state.voiceChannelId && !old) return 0;
     const voice = channelFor(guild, state.voiceChannelId);
@@ -230,6 +249,17 @@ export class Panels {
     let message =
       old?.channelId === target.id ? await existing(target, old) : null;
     if (message && message.author.id !== this.client.user?.id) message = null;
+    const shouldRepost =
+      Boolean(message) &&
+      Boolean(state.voiceChannelId) &&
+      !settings.pinPanel &&
+      (pendingRepost || songChanged);
+    let retired: Message | null = null;
+    if (shouldRepost && message) {
+      retired = message;
+      message = null;
+      this.hashes.delete(guildId);
+    }
     if (message) {
       if (force || this.hashes.get(guildId) !== payloadHash) {
         try {
@@ -254,7 +284,13 @@ export class Panels {
       const ref = { channelId: target.id, messageId: message.id };
       await this.platform.setPanel(guildId, ref);
       this.refs.set(guildId, ref);
-      if (old && old.channelId !== target.id) {
+      if (retired) {
+        try {
+          await retired.delete();
+        } catch (e) {
+          if (code(e) !== 10008) this.log("panel.retire", e);
+        }
+      } else if (old && old.channelId !== target.id) {
         const previous = channelFor(guild, old.channelId);
         if (previous) {
           const prior = await existing(previous, old).catch((e) => {
@@ -292,6 +328,8 @@ export class Panels {
     this.timers.delete(id);
     this.refs.delete(id);
     this.hashes.delete(id);
+    this.lastTrackIds.delete(id);
+    this.repostPending.delete(id);
   }
   stop() {
     this.closed = true;

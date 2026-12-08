@@ -75,8 +75,8 @@ function makeBotFixture() {
         id: msgId,
         author: { id: "bot1" },
         pinned: false,
-        edit: vi.fn(),
-        delete: vi.fn(),
+        edit: vi.fn(async () => {}),
+        delete: vi.fn(async () => {}),
       })),
     },
     send: vi.fn(async (p: unknown) => {
@@ -85,8 +85,8 @@ function makeBotFixture() {
         id: "9002",
         author: { id: "bot1" },
         pinned: false,
-        edit: vi.fn(),
-        delete: vi.fn(),
+        edit: vi.fn(async () => {}),
+        delete: vi.fn(async () => {}),
       };
     }),
   });
@@ -894,5 +894,66 @@ describe("Discord Gateway, Prefix Commands, Interactions, and Utility Controls",
         },
       ),
     ).rejects.toThrow(/Message Content Intent/);
+  });
+
+  it("moves the voice panel to the bottom after chat input or prefix replies while ignoring bot messages", async () => {
+    const f = makeBotFixture();
+    const gw = createGateway(f.client as unknown as Client, f.platform, {
+      applicationId: "123456789012345678",
+      ownerIds: [],
+      prefixMode: true,
+    });
+    gw.start();
+    try {
+      f.emitChange();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(f.vc.send).toHaveBeenCalledTimes(1);
+
+      // Bot messages in the panel channel must never trigger a repost loop.
+      f.client.emit("messageCreate", {
+        inGuild: () => true,
+        author: { bot: true, id: "bot-user" },
+        content: "panel or announcement",
+        guildId,
+        channelId: voiceId,
+        id: "m-bot",
+      });
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(f.vc.send).toHaveBeenCalledTimes(1);
+
+      // Human casual chat in the voice channel pushes the panel down.
+      f.client.emit("messageCreate", {
+        inGuild: () => true,
+        author: { bot: false, id: userId },
+        content: "hello everyone",
+        guildId,
+        channelId: voiceId,
+        id: "m-chat",
+        member: f.member,
+      });
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(f.vc.send).toHaveBeenCalledTimes(2);
+
+      // Prefix command reply lands before the panel moves below it.
+      const cmdReply = vi.fn(async () => {});
+      f.client.emit("messageCreate", {
+        inGuild: () => true,
+        author: { bot: false, id: userId },
+        content: "!np",
+        guildId,
+        channelId: voiceId,
+        id: "m-cmd",
+        member: f.member,
+        reply: cmdReply,
+      });
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(cmdReply).toHaveBeenCalledOnce();
+      expect(f.vc.send).toHaveBeenCalledTimes(3);
+      const replyOrder = cmdReply.mock.invocationCallOrder[0]!;
+      const thirdSendOrder = f.vc.send.mock.invocationCallOrder[2]!;
+      expect(thirdSendOrder).toBeGreaterThan(replyOrder);
+    } finally {
+      gw.stop();
+    }
   });
 });

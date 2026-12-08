@@ -708,6 +708,11 @@ export function createInteractions(
     )
       remember(i.guildId + "/" + i.user.id, args.query);
     await deliver(i, command, args, result);
+    if (
+      i.isChatInputCommand() &&
+      panels.tracksChannel?.(i.guildId, i.channelId)
+    )
+      panels.repost?.(i.guildId, 400);
   }
 
   return {
