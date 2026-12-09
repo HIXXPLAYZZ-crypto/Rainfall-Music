@@ -56,15 +56,18 @@ const searchPrefixes: Record<SearchSource, string> = {
 
 const variantPenalties: readonly [RegExp, number][] = [
   [
-    /\b(?:slowed|reverb|sped\s*up|speed\s*up|nightcore|8d|bass\s*boosted|lo-?fi|lofi)\b/i,
-    45,
+    /\b(?:slowed|reverb|sped\s*up|speed\s*up|nightcore|8d|3d\s*audio|bass\s*boost(?:ed)?|lo-?fi|lofi)\b/i,
+    55,
   ],
   [
-    /\b(?:karaoke|instrumental|backing\s*track|ringtone|reaction|parody|chipmunk)\b/i,
+    /\b(?:karaoke|instrumental|backing\s*track|ringtone|reaction|parody|chipmunk|ai\s*(?:cover|version|mix|song|music|generated))\b/i,
+    55,
+  ],
+  [
+    /\b(?:cover|tribute|mashup|mash\s*up|medley|remix|rmx|flip|bootleg|remake|edit|vip|reprise|hardstyle|phonk|drill|trap\s*mix|edm|dubstep|club\s*mix|metal\s*mix|dj\s+[a-z0-9]+)\b/i,
     45,
   ],
-  [/\b(?:cover|tribute|mashup|remix|flip|bootleg|metal\s*mix|reprise)\b/i, 35],
-  [/\b(?:lyrics?|lyric\s*video|status)\b/i, 30],
+  [/\b(?:lyrics?|lyric\s*video|status)\b/i, 35],
   [/\b(?:live|concert|unplugged|acoustic)\b/i, 20],
   [/\bofficial\s*(?:music\s*)?video\b|\bmusic\s*video\b/i, 12],
   [/\bfrom\s*["“'(]/i, 25],
@@ -73,10 +76,76 @@ const variantPenalties: readonly [RegExp, number][] = [
 const officialArtistPattern =
   /(?:\s-\stopic$|vevo$|official|t-series|sony\s*music|zee\s*music|yrf|saregama|tips|universal|warner|atlantic|republic|monstercat|spinnin)/i;
 
+const searchStopWords = new Set([
+  "by",
+  "ft",
+  "feat",
+  "featuring",
+  "vs",
+  "the",
+  "and",
+  "of",
+  "in",
+  "on",
+  "to",
+  "a",
+  "an",
+  "for",
+  "with",
+  "from",
+  "full",
+  "original",
+  "version",
+  "official",
+  "audio",
+  "song",
+  "music",
+  "video",
+  "hd",
+  "hq",
+  "mp3",
+]);
+
+export interface RankOptions {
+  targetDurationMs?: number;
+  artist?: string;
+  title?: string;
+  popularityByUrl?: ReadonlyMap<string, { plays: number; verified: boolean }>;
+}
+
+function variantText(v: string) {
+  return v
+    .normalize("NFKC")
+    .replace(/[_|./\\-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function consonantKey(word: string) {
+  return word.length >= 4 ? word.replace(/[aeiou]/g, "") : "";
+}
+
+function tokenMatches(needle: string, haystackWords: string[]): boolean {
+  if (haystackWords.includes(needle)) return true;
+  if (needle.length >= 4) {
+    const skel = consonantKey(needle);
+    const prefix = needle.slice(0, 4);
+    for (const candidate of haystackWords) {
+      if (candidate.includes(needle) || needle.includes(candidate)) {
+        if (Math.min(candidate.length, needle.length) >= 3) return true;
+      }
+      if (skel.length >= 3 && consonantKey(candidate) === skel) return true;
+      if (candidate.length >= 4 && candidate.startsWith(prefix)) return true;
+    }
+  }
+  return false;
+}
+
 function normSearchText(v: string) {
   return v
+    .normalize("NFKC")
     .toLowerCase()
-    .replace(/['’`".,!?|[\](){}:/\\-]+/g, " ")
+    .replace(/['’`".,!?|[\](){}:/\\_-]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -88,58 +157,165 @@ function stripParens(v: string) {
     .trim();
 }
 
-export function rankSearchTracks(query: string, tracks: Track[]): Track[] {
+export function rankSearchTracks(
+  query: string,
+  tracks: Track[],
+  opts?: RankOptions,
+): Track[] {
   if (tracks.length <= 1) return tracks;
   const normQuery = normSearchText(query);
+  const queryVariant = variantText(query);
   const queryWords = normQuery.split(" ").filter((w) => w.length > 1);
+  const significantQueryWords = queryWords.filter(
+    (w) => !searchStopWords.has(w),
+  );
+  const artistWords = opts?.artist
+    ? normSearchText(opts.artist)
+        .split(" ")
+        .filter((w) => w.length > 1 && !searchStopWords.has(w))
+    : [];
+  const allExpectedWords = [
+    ...new Set([...significantQueryWords, ...artistWords]),
+  ];
   const allowLong =
+    Boolean(opts?.targetDurationMs && opts.targetDurationMs > 12 * 60_000) ||
     /\b(?:live|mix|set|megamix|jukebox|hour|album|mashup|qawwali|podcast)\b/i.test(
-      query,
+      queryVariant,
     );
+  const queryHasX = /(?:^|\s)x(?:\s|$)/i.test(queryVariant);
   return tracks
     .map((track, index) => {
-      let score = Math.max(0, 6 - index) * 1.5;
+      let score = Math.max(0, 8 - index) * 1.25;
       const title = track.title;
       const artist = track.artist;
+      const candVariant = variantText(title);
       const fullNorm = normSearchText(`${title} ${artist}`);
+      const fullWords = fullNorm.split(" ").filter((w) => w.length > 1);
       const baseTitle = normSearchText(stripParens(title));
+      const baseTitleWords = baseTitle
+        .split(" ")
+        .filter((w) => w.length >= 3 && !searchStopWords.has(w));
+      const normCandArtist = normSearchText(artist);
+      const candArtistWords = normCandArtist
+        .split(" ")
+        .filter((w) => w.length > 1);
       const fullTitle = normSearchText(title);
 
-      if (fullTitle === normQuery) score += 30;
-      else if (baseTitle === normQuery) score += 24;
-      else if (fullNorm.includes(normQuery) && normQuery.length > 2)
-        score += 14;
-
-      if (queryWords.length) {
-        let matched = 0;
-        for (const w of queryWords) {
-          if (fullNorm.includes(w)) matched++;
-        }
-        score += (matched / queryWords.length) * 20;
+      if (normQuery) {
+        if (fullTitle === normQuery) score += 30;
+        else if (baseTitle === normQuery) score += 24;
+        else if (fullNorm.includes(normQuery) && normQuery.length > 2)
+          score += 14;
       }
 
-      if (/\bofficial\s*audio\b/i.test(title) && !/\baudio\b/i.test(query))
-        score += 12;
+      if (significantQueryWords.length) {
+        let matched = 0;
+        for (const w of significantQueryWords) {
+          if (tokenMatches(w, fullWords)) matched++;
+        }
+        score += (matched / significantQueryWords.length) * 22;
+      }
+
+      if (artistWords.length) {
+        const artistMatched = artistWords.filter((w) =>
+          tokenMatches(w, candArtistWords),
+        ).length;
+        if (artistMatched === artistWords.length) score += 28;
+        else if (artistMatched > 0)
+          score += (artistMatched / artistWords.length) * 14;
+      }
+
       if (
         track.url?.includes("music.youtube.com") ||
         track.source === "spotify"
-      )
+      ) {
         score += 10;
+      }
       if (officialArtistPattern.test(artist)) score += 16;
 
+      let penaltyCount = 0;
       for (const [pattern, penalty] of variantPenalties) {
-        if (!pattern.test(query) && pattern.test(title)) {
+        if (!pattern.test(queryVariant) && pattern.test(candVariant)) {
           score -= penalty;
+          penaltyCount++;
+        }
+      }
+      if (!queryHasX && /(?:^|\s)x(?:\s|$)/i.test(candVariant)) {
+        score -= 45;
+        penaltyCount++;
+      }
+      if (
+        !/\.(?:mp3|wav|flac)\b/i.test(query) &&
+        /\.(?:mp3|wav|flac)\b/i.test(title)
+      ) {
+        score -= 15;
+      }
+      if (
+        (title.match(/\s+[-|—]\s+|_+/g)?.length ?? 0) >= 3 &&
+        !/\b(?:mashup|medley|mix|feat|ft)\b/i.test(queryVariant)
+      ) {
+        score -= 28;
+        penaltyCount++;
+      }
+      const byMatch = /\bby\s+([a-z0-9 ]{2,40})/i.exec(candVariant);
+      if (byMatch?.[1] && allExpectedWords.length) {
+        const byWords = normSearchText(byMatch[1])
+          .split(" ")
+          .filter((w) => w.length >= 3 && !searchStopWords.has(w))
+          .slice(0, 3);
+        if (
+          byWords.length &&
+          byWords.every((w) => !tokenMatches(w, allExpectedWords))
+        ) {
+          score -= 38;
+          penaltyCount++;
+        }
+      }
+
+      let extraWords = 0;
+      if (allExpectedWords.length) {
+        for (const w of baseTitleWords) {
+          if (!tokenMatches(w, allExpectedWords)) extraWords++;
+        }
+        if (extraWords > 1) {
+          score -= Math.min(28, (extraWords - 1) * 7);
         }
       }
 
       if (
+        /\bofficial\s*audio\b/i.test(title) &&
+        !/\baudio\b/i.test(query) &&
+        penaltyCount === 0 &&
+        extraWords <= 1
+      ) {
+        score += 12;
+      }
+
+      const targetMs = opts?.targetDurationMs;
+      if (targetMs && targetMs > 0 && !track.isStream && track.durationMs > 0) {
+        const diff = Math.abs(targetMs - track.durationMs);
+        const ratio =
+          Math.max(targetMs, track.durationMs) /
+          Math.min(targetMs, track.durationMs);
+        if (diff <= 15_000) score += 32;
+        else if (diff <= 35_000) score += 20;
+        else if (diff <= 60_000) score += 4;
+        else if (diff <= 120_000 && ratio < 1.5) score -= 15;
+        else score -= 55;
+      } else if (
         !allowLong &&
         !track.isStream &&
-        (track.durationMs > 12 * 60_000 ||
+        (track.durationMs > 20 * 60_000 ||
           (track.durationMs > 0 && track.durationMs < 35_000))
       ) {
         score -= 25;
+      }
+
+      const pop = track.url ? opts?.popularityByUrl?.get(track.url) : undefined;
+      if (pop && penaltyCount === 0) {
+        if (pop.plays > 0)
+          score += Math.min(10, Math.log10(pop.plays + 1) * 1.5);
+        if (pop.verified) score += 6;
       }
 
       return { track, index, score };
@@ -805,14 +981,15 @@ export class Resolver {
     nodes: ResolverNode[],
   ): Promise<Track | undefined> {
     const term = [credit.artist, credit.title].filter(Boolean).join(" ");
-    const tracks = await this.searchTerm(term, order, nodes);
+    let tracks = await this.searchTerm(term, order, nodes, credit);
+    if (!tracks.length) tracks = await this.searchTerm(term, order, nodes);
     const chosen =
       matchCredit(credit, tracks) ??
-      rankSearchTracks(term, tracks).find(
-        (t) =>
-          !credit.length || Math.abs(credit.length - t.durationMs) <= 25_000,
-      ) ??
-      tracks[0];
+      rankSearchTracks(term, tracks, {
+        targetDurationMs: credit.length,
+        artist: credit.artist,
+        title: credit.title,
+      })[0];
     if (!chosen) return undefined;
     return {
       ...chosen,
@@ -884,13 +1061,14 @@ export class Resolver {
     term: string,
     order: SearchSource[],
     nodes: ResolverNode[],
+    credit?: Credit,
   ): Promise<Track[]> {
     const routes = order.map((s) => ({
       source: s === "ytmusic" ? "youtube" : s,
       identifier: searchPrefixes[s] + term,
     }));
     try {
-      return await this.resolveRoutes(routes, nodes, undefined, term);
+      return await this.resolveRoutes(routes, nodes, credit, term);
     } catch {
       return [];
     }
@@ -923,26 +1101,40 @@ export class Resolver {
     if (!localNodes.length && !metadataOnly) return [];
 
     const scTracks = identifier.startsWith("scsearch:")
-      ? await this.soundcloud.search(identifier.slice(9), metadataOnly ? 10 : 8)
+      ? await this.soundcloud.search(
+          identifier.slice(9),
+          metadataOnly ? 15 : 15,
+        )
       : await this.soundcloud.resolveUrl(identifier, 50);
     if (!scTracks.length) return [];
 
     const byUrl = new Map(scTracks.map((t) => [t.permalinkUrl, t]));
+    const popularityByUrl = new Map(
+      scTracks.map((t) => [
+        t.permalinkUrl,
+        { plays: t.playbackCount ?? 0, verified: Boolean(t.verified) },
+      ]),
+    );
     const candidates = scTracks.map((t) => this.toCandidateTrack(t));
     let orderedCandidates = candidates;
     if (credit) {
-      const match =
-        matchCredit(credit, candidates) ??
-        rankSearchTracks(
-          [credit.artist, credit.title].filter(Boolean).join(" "),
-          candidates,
-        ).find(
-          (t) =>
-            !credit.length || Math.abs(credit.length - t.durationMs) <= 25_000,
-        );
-      orderedCandidates = match ? [match] : rankSearchTracks("", candidates);
+      const creditTerm = [credit.artist, credit.title]
+        .filter(Boolean)
+        .join(" ");
+      const ranked = rankSearchTracks(creditTerm, candidates, {
+        targetDurationMs: credit.length,
+        artist: credit.artist,
+        title: credit.title,
+        popularityByUrl,
+      });
+      const exact = matchCredit(credit, candidates);
+      orderedCandidates = exact
+        ? [exact, ...ranked.filter((t) => t.id !== exact.id)]
+        : ranked;
     } else if (searchQuery) {
-      orderedCandidates = rankSearchTracks(searchQuery, candidates);
+      orderedCandidates = rankSearchTracks(searchQuery, candidates, {
+        popularityByUrl,
+      });
     }
 
     if (metadataOnly) {
@@ -1057,10 +1249,15 @@ export class Resolver {
               rankSearchTracks(
                 [credit.artist, credit.title].filter(Boolean).join(" "),
                 tracks,
+                {
+                  targetDurationMs: credit.length,
+                  artist: credit.artist,
+                  title: credit.title,
+                },
               ).find(
                 (t) =>
                   !credit.length ||
-                  Math.abs(credit.length - t.durationMs) <= 15_000,
+                  Math.abs(credit.length - t.durationMs) <= 25_000,
               );
             if (match) {
               return [

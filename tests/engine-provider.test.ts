@@ -473,4 +473,130 @@ describe("provider routing and downstream boundary", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("rejects AI covers, multi-artist mashups, remakes, wrong-artist covers, and mismatched cuts even on long tracks", () => {
+    const mkSc = (
+      title: string,
+      artist: string,
+      durationMs: number,
+      url = `https://soundcloud.com/u/${encodeURIComponent(title)}`,
+    ) => ({
+      id: title,
+      encoded: title,
+      title,
+      artist,
+      source: "soundcloud",
+      durationMs,
+      isStream: false,
+      seekable: true,
+      requestedBy: "u",
+      url,
+    });
+
+    const dillagi = rankSearchTracks(
+      "Nusrat Fateh Ali Khan Tumhen Dillagi Bhool Jani Paregee",
+      [
+        mkSc(
+          "Tumhen Dil Lagi Bhool Jani Parygee By Nusrat Fathe Ali Khan",
+          "Ammar Ahmed Mery",
+          603_000,
+        ),
+        mkSc(
+          "Tumhe Dillagi Bhool Jani Paray Gi",
+          "Nusrat Fateh Ali Khan",
+          1_003_000,
+        ),
+        mkSc(
+          "Tumhain Dillagi Bhool Jani - Nusrat Fateh Ali Khan",
+          "Zarathustra Baloch",
+          987_000,
+        ),
+      ],
+      { targetDurationMs: 983_000, artist: "Nusrat Fateh Ali Khan" },
+    );
+    expect(dillagi[0]!.artist).toBe("Nusrat Fateh Ali Khan");
+
+    const sanson = rankSearchTracks(
+      "Nusrat Fateh Ali Khan Sanson Ki Mala Peh Simroon",
+      [
+        mkSc(
+          "Sanson Ki Mala - Nusrat Fateh Ali Khan - Rahat - Atif Aslam - Diljit - Arijit.mp3",
+          "Ali",
+          280_000,
+        ),
+        mkSc(
+          "Sanson_Ki_Mala___Nusrat_Fateh_Ali_Khan_x_Rahat_x_Atif_Aslam_x_Diljit_x_Arijit_-_AI_Cover",
+          "Aashir Butt",
+          280_000,
+        ),
+        mkSc(
+          "Sanson Ki Mala Pe - Metal mix - remix - Ustad Nusrat Fateh Ali Khan - NFAK x Andre Antunes",
+          "Etch",
+          283_000,
+        ),
+        mkSc(
+          "Sanson Ki Mala Pe Nusrat Fateh Ali Khan",
+          "Nusrat Fateh Ali Khan",
+          990_000,
+        ),
+      ],
+      { targetDurationMs: 382_000, artist: "Nusrat Fateh Ali Khan" },
+    );
+    expect(sanson[0]!.artist).toBe("Nusrat Fateh Ali Khan");
+
+    const kehna = rankSearchTracks(
+      "Nusrat Fateh Ali Khan Kehna Ghalat Ghalat",
+      [
+        mkSc(
+          "Kehna Ghalat Ghalat _ Zamad Baig (Official Audio) _ Nusrat Fateh Ali Khan",
+          "Paradise of Musik",
+          249_000,
+        ),
+        mkSc(
+          "Kehna Ghalat Ghalat To Chhupana Sahi Sahi - Nusrat Fateh Ali Khan",
+          "Nusrat Fateh Ali Khan",
+          759_000,
+        ),
+      ],
+      { artist: "Nusrat Fateh Ali Khan" },
+    );
+    expect(kehna[0]!.artist).toBe("Nusrat Fateh Ali Khan");
+
+    const sochta = rankSearchTracks(
+      "Nusrat Fateh Ali Khan Sochta Hoon",
+      [
+        mkSc(
+          "SOCHTA HOON BY MANAN BHARDWAJ(NUSRAT FATEH ALI KHAN)",
+          "VIJΔY",
+          229_000,
+        ),
+        mkSc(
+          "Nusrat Fateh Ali Khan - Sochta Hoon Ke Wo Kitne Masoom Thay (Remix)",
+          "Musical Dude",
+          279_000,
+        ),
+        mkSc(
+          "Sochta Hoon Ke Woh Kitne Masoom Thay - Nusrat Fateh Ali Khan Qawwal",
+          "Nusrat Fateh Ali Khan",
+          1_535_000,
+        ),
+      ],
+      { artist: "Nusrat Fateh Ali Khan" },
+    );
+    expect(sochta[0]!.artist).toBe("Nusrat Fateh Ali Khan");
+
+    const typoQuery = rankSearchTracks(
+      "Sason ki mala pe by nusrat fateh ali khan",
+      [
+        mkSc("Sason Ki Mala", "Ayush Sharma", 282_000),
+        mkSc("Sanson_Ki_Mala_AI_Cover", "Aashir Butt", 280_000),
+        mkSc(
+          "Sanson Ki Mala Pe Nusrat Fateh Ali Khan",
+          "Nusrat Fateh Ali Khan",
+          990_000,
+        ),
+      ],
+    );
+    expect(typoQuery[0]!.artist).toBe("Nusrat Fateh Ali Khan");
+  });
 });

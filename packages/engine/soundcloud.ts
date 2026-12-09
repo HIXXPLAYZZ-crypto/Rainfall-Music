@@ -15,6 +15,8 @@ export interface SoundCloudTrack {
   durationMs: number;
   permalinkUrl: string;
   artwork?: string;
+  playbackCount?: number;
+  verified?: boolean;
   transcodings: SoundCloudTranscoding[];
 }
 
@@ -46,12 +48,14 @@ const rawTrackSchema = z.object({
   id: z.number().int().positive(),
   title: z.string().min(1).max(300),
   duration: z.number().int().nonnegative().default(0),
+  playback_count: z.number().int().nonnegative().nullable().optional(),
   policy: z.string().optional(),
   permalink_url: z.string().url(),
   artwork_url: z.string().url().nullable().optional(),
   user: z
     .object({
       username: z.string().min(1).max(200).optional(),
+      verified: z.boolean().optional(),
     })
     .optional(),
   media: z
@@ -104,6 +108,10 @@ function toSoundCloudTrack(raw: unknown): SoundCloudTrack | undefined {
     ...(t.artwork_url
       ? { artwork: t.artwork_url.replace("-large.", "-t500x500.") }
       : {}),
+    ...(typeof t.playback_count === "number"
+      ? { playbackCount: t.playback_count }
+      : {}),
+    ...(t.user?.verified ? { verified: true } : {}),
     transcodings,
   };
 }
