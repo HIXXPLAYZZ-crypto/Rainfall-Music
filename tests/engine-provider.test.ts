@@ -589,6 +589,11 @@ describe("provider routing and downstream boundary", () => {
       "Sason ki mala pe by nusrat fateh ali khan",
       [
         mkSc("Sason Ki Mala", "Ayush Sharma", 282_000),
+        mkSc(
+          "Sason ki mala pe by nusrat fateh ali khan",
+          "Ayush Sharma",
+          283_000,
+        ),
         mkSc("Sanson_Ki_Mala_AI_Cover", "Aashir Butt", 280_000),
         mkSc(
           "Sanson Ki Mala Pe Nusrat Fateh Ali Khan",
@@ -598,5 +603,23 @@ describe("provider routing and downstream boundary", () => {
       ],
     );
     expect(typoQuery[0]!.artist).toBe("Nusrat Fateh Ali Khan");
+
+    const rahatCoverVsOriginal = rankSearchTracks(
+      "Nusrat Fateh Ali Khan Sanson Ki Mala Peh Simroon",
+      [
+        mkSc(
+          "Sanson Ki Mala By Ustad Rahat Fateh Ali Khan",
+          "Umar Khyali",
+          286_000,
+        ),
+        mkSc(
+          "Sanson Ki Mala Pe Nusrat Fateh Ali Khan",
+          "Nusrat Fateh Ali Khan",
+          990_000,
+        ),
+      ],
+      { artist: "Nusrat Fateh Ali Khan" },
+    );
+    expect(rahatCoverVsOriginal[0]!.artist).toBe("Nusrat Fateh Ali Khan");
   });
 });

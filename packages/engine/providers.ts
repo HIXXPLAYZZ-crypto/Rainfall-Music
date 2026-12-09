@@ -173,7 +173,14 @@ export function rankSearchTracks(
     ? normSearchText(opts.artist)
         .split(" ")
         .filter((w) => w.length > 1 && !searchStopWords.has(w))
-    : [];
+    : (() => {
+        const qBy = /\bby\s+([a-z0-9 ]{2,50})$/i.exec(queryVariant);
+        return qBy?.[1]
+          ? normSearchText(qBy[1])
+              .split(" ")
+              .filter((w) => w.length > 1 && !searchStopWords.has(w))
+          : [];
+      })();
   const allExpectedWords = [
     ...new Set([...significantQueryWords, ...artistWords]),
   ];
@@ -220,9 +227,10 @@ export function rankSearchTracks(
         const artistMatched = artistWords.filter((w) =>
           tokenMatches(w, candArtistWords),
         ).length;
-        if (artistMatched === artistWords.length) score += 28;
+        if (artistMatched === artistWords.length) score += 34;
         else if (artistMatched > 0)
           score += (artistMatched / artistWords.length) * 14;
+        else if (!officialArtistPattern.test(artist)) score -= 12;
       }
 
       if (
@@ -263,11 +271,22 @@ export function rankSearchTracks(
           .split(" ")
           .filter((w) => w.length >= 3 && !searchStopWords.has(w))
           .slice(0, 3);
+        const queryBy = /\bby\s+([a-z0-9 ]{2,40})/i.exec(queryVariant);
+        const queryByLead = queryBy?.[1]
+          ? normSearchText(queryBy[1])
+              .split(" ")
+              .find((w) => w.length >= 3 && !searchStopWords.has(w))
+          : undefined;
+        const leadUnknown =
+          byWords[0] &&
+          (!tokenMatches(byWords[0], allExpectedWords) ||
+            (queryByLead && !tokenMatches(byWords[0], [queryByLead])));
         if (
           byWords.length &&
-          byWords.every((w) => !tokenMatches(w, allExpectedWords))
+          (leadUnknown ||
+            byWords.every((w) => !tokenMatches(w, allExpectedWords)))
         ) {
-          score -= 38;
+          score -= 42;
           penaltyCount++;
         }
       }
